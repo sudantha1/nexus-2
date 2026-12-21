@@ -1,12 +1,18 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="bg_base">#0B0D10</color>
-    <color name="glass_surface">#D915181E</color>
-    <color name="glass_pill">#B3222730</color>
-    <color name="glass_pill_active">#CC2E3440</color>
+    <color name="bg_incognito">#131522</color>
+    <color name="glass_surface">#E614171D</color>
+    <color name="glass_pill">#BF20252E</color>
+    <color name="glass_pill_active">#E6323946</color>
+    <color name="glass_menu_bg">#F51C2029</color>
+    <color name="glass_dialog_bg">#F521252E</color>
     <color name="glass_border">#26FFFFFF</color>
+    <color name="glass_border_strong">#4DFFFFFF</color>
     <color name="text_primary">#F2F4F8</color>
     <color name="text_secondary">#9AA3B2</color>
     <color name="accent_subtle">#D8DEE9</color>
-    <color name="scrim_dark">#99000000</color>
+    <color name="accent_btn_bg">#DCE2EC</color>
+    <color name="accent_btn_fg">#0B0D10</color>
+    <color name="scrim_dark">#A6000000</color>
 </resources>
