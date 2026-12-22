@@ -1,8 +1,10 @@
 package com.sudantha1.nexus
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
@@ -15,6 +17,7 @@ import android.view.ViewGroup
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
@@ -45,6 +48,11 @@ import com.sudantha1.nexus.data.BrowserStorage
 import com.sudantha1.nexus.data.EngineIconLoader
 import com.sudantha1.nexus.databinding.ActivityMainBinding
 import com.sudantha1.nexus.databinding.DialogNexusConfirmBinding
+import com.sudantha1.nexus.media.BackgroundWebView
+import com.sudantha1.nexus.media.MediaBridgeJs
+import com.sudantha1.nexus.media.MediaController
+import com.sudantha1.nexus.media.MediaPlaybackService
+import com.sudantha1.nexus.media.MediaState
 import com.sudantha1.nexus.model.BrowserTab
 import com.sudantha1.nexus.model.SearchEngine
 import com.sudantha1.nexus.model.SearchSuggestion
@@ -72,7 +80,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var engineAdapter: SearchEngineAdapter
     private lateinit var backCallback: OnBackPressedCallback
 
-    private val liveWebViews = LinkedHashMap<String, WebView>(16, 0.75f, true)
+    private val liveWebViews = LinkedHashMap<String, BackgroundWebView>(16, 0.75f, true)
     private val hibernatedStates = mutableMapOf<String, Bundle>()
 
     private val tabs = mutableListOf<BrowserTab>()
@@ -92,6 +100,7 @@ class MainActivity : AppCompatActivity() {
     private var isSelectionMode: Boolean = false
     private var isGridMode: Boolean = false
     private var isPageLoading: Boolean = false
+    private var askedNotificationPermission: Boolean = false
 
     private val suggestExecutor = Executors.newSingleThreadExecutor()
     @Volatile
@@ -108,6 +117,16 @@ class MainActivity : AppCompatActivity() {
             if (!spoken.isNullOrEmpty()) {
                 binding.etSearchOverlay.setText(spoken)
                 submitSearchOrUrl(spoken)
+            }
+        }
+    }
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) {
+            MediaController.currentState?.let { state ->
+                MediaPlaybackService.startOrUpdate(this, state)
             }
         }
     }
@@ -138,12 +157,29 @@ class MainActivity : AppCompatActivity() {
         enableHighRefreshRate()
         setupEdgeToEdgeInsets()
         setupPredictiveBack()
+        setupMediaController()
         setupSearchOverlay()
         setupTabManager()
         setupBottomBarControls()
 
         preloadSearchEngineIcons()
         restoreOrCreateInitialTabs()
+        handleNotificationTabIntent(intent)
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNotificationTabIntent(intent)
+    }
+
+    private fun handleNotificationTabIntent(intent: Intent?) {
+        val targetTabId = intent?.getStringExtra(MediaPlaybackService.EXTRA_TAB_ID) ?: return
+        if (tabs.any { it.id == targetTabId }) {
+            setSearchOverlayVisible(false)
+            setTabManagerVisible(false)
+            activateTab(targetTabId)
+        }
     }
 
     override fun onPause() {
@@ -157,6 +193,85 @@ class MainActivity : AppCompatActivity() {
         CookieManager.getInstance().flush()
         persistState()
     }
+
+    // ==================== Background Media Bridge ====================
+
+    private fun setupMediaController() {
+        MediaController.attach(
+            onCommand = { tabId, action ->
+                runOnUiThread {
+                    val wv = liveWebViews[tabId] ?: return@runOnUiThread
+                    wv.evaluateJavascript(MediaBridgeJs.buildControlCall(action), null)
+                }
+            },
+            onStopped = { tabId ->
+                runOnUiThread {
+                    liveWebViews[tabId]?.keepAliveInBackground = false
+                }
+            }
+        )
+    }
+
+    private inner class WebMediaBridge(private val tabId: String) {
+        @JavascriptInterface
+        fun onMediaState(
+            title: String?,
+            artist: String?,
+            artworkUrl: String?,
+            host: String?,
+            isPlaying: Boolean
+        ) {
+            runOnUiThread {
+                if (isDestroyed) return@runOnUiThread
+                val tab = tabs.firstOrNull { it.id == tabId } ?: return@runOnUiThread
+                val activeMediaTab = MediaController.activeMediaTabId
+
+                // Ignore paused updates from non-active media tabs
+                if (!isPlaying && activeMediaTab != tabId) return@runOnUiThread
+
+                // If another tab was playing, pause it so only one tab plays at a time
+                if (isPlaying && activeMediaTab != null && activeMediaTab != tabId) {
+                    liveWebViews[activeMediaTab]?.apply {
+                        keepAliveInBackground = false
+                        evaluateJavascript(MediaBridgeJs.buildControlCall("pause"), null)
+                    }
+                }
+
+                liveWebViews[tabId]?.keepAliveInBackground = true
+
+                val state = MediaState(
+                    tabId = tabId,
+                    title = title?.takeIf { it.isNotBlank() } ?: tab.title.ifBlank { "Playing media" },
+                    artist = artist?.takeIf { it.isNotBlank() } ?: tab.displayHost(),
+                    artworkUrl = artworkUrl.orEmpty(),
+                    host = host?.takeIf { it.isNotBlank() } ?: tab.displayHost(),
+                    isPlaying = isPlaying
+                )
+
+                requestNotificationPermissionIfNeeded()
+                MediaPlaybackService.startOrUpdate(this@MainActivity, state)
+            }
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU) return
+        if (askedNotificationPermission) return
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.POST_NOTIFICATIONS
+        ) == PackageManager.PERMISSION_GRANTED
+        if (!granted) {
+            askedNotificationPermission = true
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun injectMediaBridge(view: WebView?) {
+        view?.evaluateJavascript(MediaBridgeJs.SCRIPT, null)
+    }
+
+    // ==================== Tabs & Live WebView Pool ====================
 
     private fun preloadSearchEngineIcons() {
         engineIconLoader.preloadMissing { _, _ ->
@@ -188,13 +303,15 @@ class MainActivity : AppCompatActivity() {
         storage.saveTabsAndGroups(tabs, activeTabId, tabGroups)
     }
 
-    private fun activeWebView(): WebView? = liveWebViews[activeTabId]
+    private fun activeWebView(): BackgroundWebView? = liveWebViews[activeTabId]
 
-    private fun getOrCreateWebView(tab: BrowserTab): WebView {
+    private fun getOrCreateWebView(tab: BrowserTab): BackgroundWebView {
         liveWebViews[tab.id]?.let { return it }
 
         if (liveWebViews.size >= MAX_LIVE_WEBVIEWS) {
-            val victimId = liveWebViews.keys.firstOrNull { it != activeTabId && it != tab.id }
+            val victimId = liveWebViews.keys.firstOrNull {
+                it != activeTabId && it != tab.id && it != MediaController.activeMediaTabId
+            }
             if (victimId != null) {
                 val victim = liveWebViews.remove(victimId)
                 if (victim != null) {
@@ -221,11 +338,11 @@ class MainActivity : AppCompatActivity() {
     }
 
     @SuppressLint("SetJavaScriptEnabled")
-    private fun buildWebViewForTab(tab: BrowserTab): WebView {
+    private fun buildWebViewForTab(tab: BrowserTab): BackgroundWebView {
         val tabId = tab.id
         val isIncognito = tab.isIncognito
 
-        return WebView(this).apply {
+        return BackgroundWebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
@@ -235,6 +352,7 @@ class MainActivity : AppCompatActivity() {
             visibility = View.GONE
 
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, !isIncognito)
+            addJavascriptInterface(WebMediaBridge(tabId), "NexusMediaBridge")
 
             settings.apply {
                 javaScriptEnabled = true
@@ -276,7 +394,13 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
 
+                override fun onPageCommitVisible(view: WebView?, url: String?) {
+                    super.onPageCommitVisible(view, url)
+                    injectMediaBridge(view)
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
+                    injectMediaBridge(view)
                     if (!url.isNullOrBlank()) {
                         updateTabMeta(tabId, title = view?.title, url = url)
                     }
@@ -300,6 +424,9 @@ class MainActivity : AppCompatActivity() {
                     view: WebView?,
                     detail: RenderProcessGoneDetail?
                 ): Boolean {
+                    if (tabId == MediaController.activeMediaTabId) {
+                        MediaPlaybackService.stop(this@MainActivity)
+                    }
                     val currentUrl = tabs.firstOrNull { it.id == tabId }?.url
                         ?: defaultSearchEngine.homeUrl
                     liveWebViews.remove(tabId)
@@ -319,6 +446,7 @@ class MainActivity : AppCompatActivity() {
 
             webChromeClient = object : WebChromeClient() {
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    if (newProgress >= 25) injectMediaBridge(view)
                     if (tabId == activeTabId) {
                         binding.progressBar.progress = newProgress
                         binding.progressBar.isVisible = newProgress in 1..99
@@ -338,11 +466,18 @@ class MainActivity : AppCompatActivity() {
 
     private fun activateTab(tabId: String) {
         val target = tabs.firstOrNull { it.id == tabId } ?: return
+        val mediaTabId = MediaController.activeMediaTabId
 
         liveWebViews.forEach { (id, wv) ->
             if (id != tabId) {
                 wv.visibility = View.GONE
-                wv.onPause()
+                if (id == mediaTabId) {
+                    // Keep playing media tab running in background while browsing other tabs
+                    wv.keepAliveInBackground = true
+                } else {
+                    wv.keepAliveInBackground = false
+                    wv.onPause()
+                }
             }
         }
 
@@ -350,6 +485,7 @@ class MainActivity : AppCompatActivity() {
         CookieManager.getInstance().setAcceptCookie(!target.isIncognito)
 
         val wv = getOrCreateWebView(target)
+        wv.keepAliveInBackground = (tabId == mediaTabId)
         wv.visibility = View.VISIBLE
         wv.onResume()
 
@@ -985,6 +1121,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun destroyTabWebView(tabId: String) {
+        if (tabId == MediaController.activeMediaTabId) {
+            MediaPlaybackService.stop(this)
+        }
         hibernatedStates.remove(tabId)
         val wv = liveWebViews.remove(tabId) ?: return
         binding.webContainer.removeView(wv)
@@ -1315,6 +1454,8 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         CookieManager.getInstance().flush()
         persistState()
+        MediaPlaybackService.stop(this)
+        MediaController.detach()
         suggestExecutor.shutdownNow()
         engineIconLoader.shutdown()
         binding.webContainer.removeAllViews()
