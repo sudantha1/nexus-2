@@ -54,7 +54,6 @@
                 android:contentDescription="Forward"
                 android:src="@drawable/ic_forward" />
 
-            <!-- Clean Main-Domain Pill (Tap to open Search Overlay) -->
             <TextView
                 android:id="@+id/tvUrlDomain"
                 android:layout_width="0dp"
@@ -126,46 +125,6 @@
                 android:paddingTop="10dp"
                 android:paddingBottom="10dp">
 
-                <!-- Current Page Full URL Quick Bar (Copy / Edit) -->
-                <LinearLayout
-                    android:id="@+id/currentPageStrip"
-                    android:layout_width="match_parent"
-                    android:layout_height="44dp"
-                    android:layout_marginBottom="8dp"
-                    android:background="@drawable/bg_glass_pill"
-                    android:gravity="center_vertical"
-                    android:orientation="horizontal"
-                    android:paddingStart="14dp"
-                    android:paddingEnd="6dp"
-                    android:visibility="gone">
-
-                    <TextView
-                        android:id="@+id/tvCurrentFullUrl"
-                        android:layout_width="0dp"
-                        android:layout_height="wrap_content"
-                        android:layout_weight="1"
-                        android:ellipsize="end"
-                        android:singleLine="true"
-                        android:textColor="@color/text_secondary"
-                        android:textSize="12sp" />
-
-                    <ImageButton
-                        android:id="@+id/btnCopyUrl"
-                        android:layout_width="36dp"
-                        android:layout_height="36dp"
-                        android:background="?attr/selectableItemBackgroundBorderless"
-                        android:contentDescription="Copy URL"
-                        android:src="@drawable/ic_copy" />
-
-                    <ImageButton
-                        android:id="@+id/btnEditUrl"
-                        android:layout_width="36dp"
-                        android:layout_height="36dp"
-                        android:background="?attr/selectableItemBackgroundBorderless"
-                        android:contentDescription="Edit URL"
-                        android:src="@drawable/ic_edit" />
-                </LinearLayout>
-
                 <!-- Rounded History & Suggestions Card -->
                 <FrameLayout
                     android:id="@+id/searchSuggestionsCard"
@@ -194,7 +153,7 @@
                         android:visibility="gone" />
                 </FrameLayout>
 
-                <!-- Bottom Pill Search Bar (Engine Logo | Input | Clear/Mic) -->
+                <!-- Bottom Pill Search Bar -->
                 <LinearLayout
                     android:id="@+id/searchBottomBar"
                     android:layout_width="match_parent"
@@ -220,7 +179,8 @@
                             android:layout_height="26dp"
                             android:layout_gravity="center"
                             android:contentDescription="Switch search engine"
-                            android:src="@drawable/ic_engine_google" />
+                            android:scaleType="fitCenter"
+                            android:src="@drawable/ic_globe" />
 
                         <ImageView
                             android:layout_width="8dp"
