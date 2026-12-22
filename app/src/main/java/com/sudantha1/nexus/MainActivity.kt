@@ -256,7 +256,7 @@ class MainActivity : AppCompatActivity() {
         persistState()
     }
 
-    // ==================== Redirect Confirmation Popup ====================
+    // ==================== Redirect & External App Handling ====================
 
     private fun extractRootDomain(host: String): String {
         val clean = host.trim().lowercase().removePrefix("www.")
@@ -295,6 +295,50 @@ class MainActivity : AppCompatActivity() {
             }
         }
         return cleaned
+    }
+
+    private fun openExternalUri(rawUrl: String): Boolean {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return false
+
+        if (trimmed.startsWith("intent://", ignoreCase = true)) {
+            val parsedIntent = runCatching {
+                Intent.parseUri(trimmed, Intent.URI_INTENT_SCHEME).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    component = null
+                    selector = null
+                }
+            }.getOrNull() ?: return false
+
+            val launched = runCatching {
+                startActivity(parsedIntent)
+                true
+            }.getOrDefault(false)
+
+            if (launched) return true
+
+            val fallbackUrl = parsedIntent.getStringExtra("browser_fallback_url")
+            if (!fallbackUrl.isNullOrBlank()) {
+                activeWebView()?.loadUrl(prepareFinalNavigationUrl(fallbackUrl))
+                return true
+            }
+            return false
+        }
+
+        return runCatching {
+            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+                addCategory(Intent.CATEGORY_BROWSABLE)
+            }
+            startActivity(intent)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun applyPopupSettingToAllWebViews() {
+        val allowAutoOpen = !siteSettings.popupBlockEnabled
+        liveWebViews.values.forEach { wv ->
+            wv.settings.javaScriptCanOpenWindowsAutomatically = allowAutoOpen
+        }
     }
 
     private fun showRedirectConfirmDialog(
@@ -378,14 +422,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    @SuppressLint("SetJavaScriptEnabled")
     private fun capturePopupUrlAndHandle(
         resultMsg: Message?,
         tabId: String,
         isIncognito: Boolean
     ): Boolean {
         val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-        val tempWebView = WebView(this)
+        val tempWebView = WebView(this).apply {
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+        }
         var handled = false
+
+        fun isRealUrl(u: String?): Boolean {
+            val s = u?.trim().orEmpty()
+            return s.isNotEmpty() && !s.equals("about:blank", ignoreCase = true)
+        }
 
         fun cleanupAndDispatch(capturedUrl: String?) {
             if (handled) return
@@ -395,10 +448,12 @@ class MainActivity : AppCompatActivity() {
                     tempWebView.stopLoading()
                     tempWebView.destroy()
                 }
-                if (!capturedUrl.isNullOrBlank() &&
-                    (capturedUrl.startsWith("http://") || capturedUrl.startsWith("https://"))
-                ) {
-                    handleWindowOpenUrl(capturedUrl, tabId, isIncognito)
+                val url = capturedUrl?.trim().orEmpty()
+                if (url.isEmpty() || url.equals("about:blank", ignoreCase = true)) return@post
+                if (url.startsWith("http://") || url.startsWith("https://")) {
+                    handleWindowOpenUrl(url, tabId, isIncognito)
+                } else {
+                    openExternalUri(url)
                 }
             }
         }
@@ -408,17 +463,22 @@ class MainActivity : AppCompatActivity() {
                 view: WebView?,
                 request: WebResourceRequest?
             ): Boolean {
-                cleanupAndDispatch(request?.url?.toString())
-                return true
+                val u = request?.url?.toString()
+                if (isRealUrl(u)) {
+                    cleanupAndDispatch(u)
+                    return true
+                }
+                return false
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                cleanupAndDispatch(url)
+                if (isRealUrl(url)) {
+                    cleanupAndDispatch(url)
+                }
             }
         }
 
-        // Safety cleanup in case popup never loads a URL
-        mainHandler.postDelayed({ cleanupAndDispatch(null) }, 4000L)
+        mainHandler.postDelayed({ cleanupAndDispatch(null) }, 6000L)
 
         transport.webView = tempWebView
         resultMsg.sendToTarget()
@@ -523,6 +583,7 @@ class MainActivity : AppCompatActivity() {
         binding.switchSettingsPopupBlock.setOnCheckedChangeListener { _, isChecked ->
             if (isBindingMenuSwitches) return@setOnCheckedChangeListener
             siteSettings.setPopupBlock(isChecked)
+            applyPopupSettingToAllWebViews()
         }
 
         binding.btnAddBlocklistUrl.setOnClickListener {
@@ -692,6 +753,7 @@ class MainActivity : AppCompatActivity() {
         binding.switchGlobalPopupBlock.setOnCheckedChangeListener { _, isChecked ->
             if (isBindingMenuSwitches) return@setOnCheckedChangeListener
             siteSettings.setPopupBlock(isChecked)
+            applyPopupSettingToAllWebViews()
         }
 
         binding.switchGlobalHttps.setOnCheckedChangeListener { _, isChecked ->
@@ -1118,7 +1180,7 @@ class MainActivity : AppCompatActivity() {
                 builtInZoomControls = true
                 displayZoomControls = false
                 mediaPlaybackRequiresUserGesture = false
-                javaScriptCanOpenWindowsAutomatically = false
+                javaScriptCanOpenWindowsAutomatically = !siteSettings.popupBlockEnabled
                 setSupportMultipleWindows(true)
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 cacheMode = if (isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
@@ -1149,7 +1211,7 @@ class MainActivity : AppCompatActivity() {
                     val uri = request?.url ?: return false
                     val scheme = uri.scheme?.lowercase() ?: return false
                     if (scheme != "http" && scheme != "https") {
-                        runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                        openExternalUri(uri.toString())
                         return true
                     }
 
@@ -1302,27 +1364,30 @@ class MainActivity : AppCompatActivity() {
                     isUserGesture: Boolean,
                     resultMsg: Message?
                 ): Boolean {
+                    // Block only automatic popups that were NOT triggered by a user tap
+                    if (siteSettings.popupBlockEnabled && !isUserGesture) {
+                        tabBlockedCounts.getOrPut(tabId) { AtomicInteger(0) }.incrementAndGet()
+                        return false
+                    }
+
                     val hit = view?.hitTestResult
                     val hitUrl = hit?.extra?.trim().orEmpty()
-                    val isRealAnchor = (hit?.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
-                        hit?.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) &&
-                        (hitUrl.startsWith("http://") || hitUrl.startsWith("https://"))
+                    val isAnchorHit = hit?.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                        hit?.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
 
-                    if (siteSettings.popupBlockEnabled) {
-                        // Block automatic/script popups; allow legitimate user-tapped links
-                        if (!isUserGesture || !isRealAnchor) {
-                            tabBlockedCounts.getOrPut(tabId) { AtomicInteger(0) }.incrementAndGet()
+                    if (isAnchorHit && hitUrl.isNotEmpty()) {
+                        if (hitUrl.startsWith("http://") || hitUrl.startsWith("https://")) {
+                            handleWindowOpenUrl(hitUrl, tabId, isIncognito)
+                            return false
+                        } else if (!hitUrl.startsWith("javascript:", ignoreCase = true) &&
+                            !hitUrl.startsWith("#")
+                        ) {
+                            openExternalUri(hitUrl)
                             return false
                         }
-                        handleWindowOpenUrl(hitUrl, tabId, isIncognito)
-                        return false
                     }
 
-                    // Popup blocker is OFF -> handle cleanly (and ask before redirect if enabled)
-                    if (isRealAnchor) {
-                        handleWindowOpenUrl(hitUrl, tabId, isIncognito)
-                        return false
-                    }
+                    // Handles <button>, <div>, and JS window.open() clicks properly
                     return capturePopupUrlAndHandle(resultMsg, tabId, isIncognito)
                 }
 
