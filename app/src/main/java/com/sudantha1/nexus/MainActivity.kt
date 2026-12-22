@@ -2,9 +2,6 @@ package com.sudantha1.nexus
 
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -45,6 +42,7 @@ import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import com.sudantha1.nexus.data.BrowserStorage
+import com.sudantha1.nexus.data.EngineIconLoader
 import com.sudantha1.nexus.databinding.ActivityMainBinding
 import com.sudantha1.nexus.databinding.DialogNexusConfirmBinding
 import com.sudantha1.nexus.model.BrowserTab
@@ -67,13 +65,13 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var storage: BrowserStorage
+    private lateinit var engineIconLoader: EngineIconLoader
     private lateinit var tabAdapter: TabAdapter
     private lateinit var groupAdapter: TabGroupAdapter
     private lateinit var suggestionAdapter: SearchSuggestionAdapter
     private lateinit var engineAdapter: SearchEngineAdapter
     private lateinit var backCallback: OnBackPressedCallback
 
-    // Live WebView pool (keeps each tab's state & scroll alive without reloading)
     private val liveWebViews = LinkedHashMap<String, WebView>(16, 0.75f, true)
     private val hibernatedStates = mutableMapOf<String, Bundle>()
 
@@ -86,6 +84,7 @@ class MainActivity : AppCompatActivity() {
 
     private var activeTabId: String = ""
     private var defaultSearchEngine: SearchEngine = SearchEngine.GOOGLE
+    private var engineIconVersion: Int = 0
     private var currentSection: TabSection = TabSection.NORMAL
     private var activeGroupFilterId: String? = null
     private var tabSearchQuery: String = ""
@@ -129,11 +128,11 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         storage = BrowserStorage(this)
+        engineIconLoader = EngineIconLoader(this)
         defaultSearchEngine = storage.getDefaultEngine()
         searchHistory.addAll(storage.loadSearchHistory())
         tabGroups.addAll(storage.loadGroups())
 
-        // Ensure cookies persist properly for logins
         CookieManager.getInstance().setAcceptCookie(true)
 
         enableHighRefreshRate()
@@ -143,6 +142,7 @@ class MainActivity : AppCompatActivity() {
         setupTabManager()
         setupBottomBarControls()
 
+        preloadSearchEngineIcons()
         restoreOrCreateInitialTabs()
     }
 
@@ -156,6 +156,15 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
         CookieManager.getInstance().flush()
         persistState()
+    }
+
+    private fun preloadSearchEngineIcons() {
+        engineIconLoader.preloadMissing { _, _ ->
+            if (!isDestroyed) {
+                engineIconVersion++
+                updateSearchEngineUi()
+            }
+        }
     }
 
     private fun restoreOrCreateInitialTabs() {
@@ -184,7 +193,6 @@ class MainActivity : AppCompatActivity() {
     private fun getOrCreateWebView(tab: BrowserTab): WebView {
         liveWebViews[tab.id]?.let { return it }
 
-        // Hibernate oldest inactive WebView if we exceed the live RAM cap
         if (liveWebViews.size >= MAX_LIVE_WEBVIEWS) {
             val victimId = liveWebViews.keys.firstOrNull { it != activeTabId && it != tab.id }
             if (victimId != null) {
@@ -331,7 +339,6 @@ class MainActivity : AppCompatActivity() {
     private fun activateTab(tabId: String) {
         val target = tabs.firstOrNull { it.id == tabId } ?: return
 
-        // Pause & hide all other live WebViews without destroying or reloading them
         liveWebViews.forEach { (id, wv) ->
             if (id != tabId) {
                 wv.visibility = View.GONE
@@ -497,17 +504,20 @@ class MainActivity : AppCompatActivity() {
             itemAnimator = null
         }
 
-        engineAdapter = SearchEngineAdapter { selectedEngine ->
-            defaultSearchEngine = selectedEngine
-            storage.saveDefaultEngine(selectedEngine)
-            updateSearchEngineUi()
-            binding.enginePickerScrim.isVisible = false
-            Toast.makeText(
-                this,
-                "Default search: ${selectedEngine.displayName}",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
+        engineAdapter = SearchEngineAdapter(
+            iconProvider = { engineIconLoader.getCached(it) },
+            onEngineSelected = { selectedEngine ->
+                defaultSearchEngine = selectedEngine
+                storage.saveDefaultEngine(selectedEngine)
+                updateSearchEngineUi()
+                binding.enginePickerScrim.isVisible = false
+                Toast.makeText(
+                    this,
+                    "Default search: ${selectedEngine.displayName}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        )
 
         binding.rvSearchEngines.apply {
             layoutManager = LinearLayoutManager(this@MainActivity)
@@ -519,6 +529,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnSearchEnginePicker.setOnClickListener {
             hideKeyboard(binding.etSearchOverlay)
+            preloadSearchEngineIcons()
             updateSearchEngineUi()
             binding.enginePickerScrim.isVisible = true
             updateBackCallbackState()
@@ -526,21 +537,6 @@ class MainActivity : AppCompatActivity() {
         binding.enginePickerScrim.setOnClickListener {
             binding.enginePickerScrim.isVisible = false
             updateBackCallbackState()
-        }
-
-        binding.btnCopyUrl.setOnClickListener {
-            val fullUrl = currentActiveUrl()
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("URL", fullUrl))
-            Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show()
-        }
-
-        binding.btnEditUrl.setOnClickListener {
-            val fullUrl = currentActiveUrl()
-            binding.etSearchOverlay.setText(fullUrl)
-            binding.etSearchOverlay.selectAll()
-            binding.etSearchOverlay.requestFocus()
-            showKeyboard(binding.etSearchOverlay)
         }
 
         binding.btnClearSearchInput.setOnClickListener {
@@ -583,27 +579,29 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateSearchEngineUi() {
-        binding.ivActiveEngineLogo.setImageResource(defaultSearchEngine.iconRes)
+        val activeLogo = engineIconLoader.getCached(defaultSearchEngine)
+        if (activeLogo != null) {
+            binding.ivActiveEngineLogo.setImageBitmap(activeLogo)
+        } else {
+            binding.ivActiveEngineLogo.setImageResource(R.drawable.ic_globe)
+        }
+
         val items = SearchEngine.entries.map {
-            SearchEngineItem(engine = it, isSelected = it == defaultSearchEngine)
+            SearchEngineItem(
+                engine = it,
+                isSelected = it == defaultSearchEngine,
+                iconVersion = engineIconVersion
+            )
         }
         engineAdapter.submitList(items)
-    }
-
-    private fun currentActiveUrl(): String {
-        return activeWebView()?.url?.takeIf { it.isNotBlank() }
-            ?: tabs.firstOrNull { it.id == activeTabId }?.url
-            ?: defaultSearchEngine.homeUrl
     }
 
     private fun setSearchOverlayVisible(visible: Boolean) {
         binding.searchOverlayScreen.isVisible = visible
         binding.enginePickerScrim.isVisible = false
         if (visible) {
-            val fullUrl = currentActiveUrl()
-            binding.currentPageStrip.isVisible = fullUrl.isNotBlank()
-            binding.tvCurrentFullUrl.text = fullUrl
-
+            preloadSearchEngineIcons()
+            updateSearchEngineUi()
             binding.etSearchOverlay.setText("")
             binding.btnClearSearchInput.isVisible = false
             binding.btnVoiceSearch.isVisible = true
@@ -621,7 +619,6 @@ class MainActivity : AppCompatActivity() {
     private fun refreshSearchSuggestions(query: String) {
         latestSuggestQuery = query
 
-        // 1. Immediate local history list (oldest top -> newest bottom near thumb)
         val matchingHistory = if (query.isBlank()) {
             searchHistory.take(12)
         } else {
@@ -635,7 +632,6 @@ class MainActivity : AppCompatActivity() {
         suggestionAdapter.submitList(localList)
         binding.tvNoSearchHistory.isVisible = localList.isEmpty() && query.isBlank()
 
-        // 2. Async live search suggestions on background thread (StrictMode safe)
         if (query.length >= 2 && !looksLikeUrl(query)) {
             suggestExecutor.execute {
                 val remote = fetchLiveSuggestions(query)
@@ -1320,6 +1316,7 @@ class MainActivity : AppCompatActivity() {
         CookieManager.getInstance().flush()
         persistState()
         suggestExecutor.shutdownNow()
+        engineIconLoader.shutdown()
         binding.webContainer.removeAllViews()
         liveWebViews.values.forEach { it.destroy() }
         liveWebViews.clear()
