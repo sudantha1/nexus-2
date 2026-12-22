@@ -1,15 +1,12 @@
 package com.sudantha1.nexus.model
 
-import androidx.annotation.DrawableRes
-import com.sudantha1.nexus.R
-
 enum class SearchEngine(
     val id: String,
     val displayName: String,
     val domain: String,
     val homeUrl: String,
     val searchUrlPrefix: String,
-    @DrawableRes val iconRes: Int
+    val siteIconUrls: List<String>
 ) {
     GOOGLE(
         id = "google",
@@ -17,7 +14,10 @@ enum class SearchEngine(
         domain = "google.com",
         homeUrl = "https://www.google.com",
         searchUrlPrefix = "https://www.google.com/search?q=",
-        iconRes = R.drawable.ic_engine_google
+        siteIconUrls = listOf(
+            "https://www.google.com/images/branding/googleg/1x/googleg_standard_color_128dp.png",
+            "https://www.google.com/favicon.ico"
+        )
     ),
     DUCKDUCKGO(
         id = "ddg",
@@ -25,7 +25,10 @@ enum class SearchEngine(
         domain = "duckduckgo.com",
         homeUrl = "https://duckduckgo.com",
         searchUrlPrefix = "https://duckduckgo.com/?q=",
-        iconRes = R.drawable.ic_engine_ddg
+        siteIconUrls = listOf(
+            "https://duckduckgo.com/assets/icons/meta/DDG-icon_256x256.png",
+            "https://duckduckgo.com/favicon.ico"
+        )
     ),
     BRAVE(
         id = "brave",
@@ -33,7 +36,10 @@ enum class SearchEngine(
         domain = "search.brave.com",
         homeUrl = "https://search.brave.com",
         searchUrlPrefix = "https://search.brave.com/search?q=",
-        iconRes = R.drawable.ic_engine_brave
+        siteIconUrls = listOf(
+            "https://brave.com/static-assets/images/brave-logo-sans-text.png",
+            "https://search.brave.com/favicon.ico"
+        )
     ),
     BING(
         id = "bing",
@@ -41,7 +47,10 @@ enum class SearchEngine(
         domain = "bing.com",
         homeUrl = "https://www.bing.com",
         searchUrlPrefix = "https://www.bing.com/search?q=",
-        iconRes = R.drawable.ic_engine_bing
+        siteIconUrls = listOf(
+            "https://www.bing.com/sa/simg/favicon-trans-bg-blue-mg-png.png",
+            "https://www.bing.com/favicon.ico"
+        )
     ),
     ECOSIA(
         id = "ecosia",
@@ -49,7 +58,10 @@ enum class SearchEngine(
         domain = "ecosia.org",
         homeUrl = "https://www.ecosia.org",
         searchUrlPrefix = "https://www.ecosia.org/search?q=",
-        iconRes = R.drawable.ic_engine_ecosia
+        siteIconUrls = listOf(
+            "https://www.ecosia.org/static/icons/favicon-192x192.png",
+            "https://www.ecosia.org/favicon.ico"
+        )
     );
 
     companion object {
