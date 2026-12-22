@@ -53,209 +53,6 @@ object AdBlocker {
     private val subscriptions = mutableListOf<BlocklistSource>()
     private val manualRules = mutableListOf<String>()
 
-    private val SEARCH_ENGINE_HOSTS = hashSetOf(
-        "google.com",
-        "duckduckgo.com",
-        "search.brave.com",
-        "bing.com",
-        "ecosia.org"
-    )
-
-    // Rotating betting / pop-under / spam URL tokens (catches mirrors like 1xlite-3074.pro)
-    private val AD_URL_KEYWORDS = listOf(
-        "1xlite",
-        "1xbet",
-        "melbet",
-        "mostbet",
-        "linebet",
-        "megapari",
-        "betwinner",
-        "paripesa",
-        "truepass",
-        "refpa",
-        "popunder",
-        "popads",
-        "popcash",
-        "adsterra",
-        "propellerads",
-        "monetag",
-        "onclickmax",
-        "onclickalgo",
-        "clickadu",
-        "hilltopads",
-        "exoclick",
-        "juicyads",
-        "trafficjunky"
-    )
-
-    // Curated high-impact built-in ad, tracker, pop-under & cryptominer hosts
-    private val BUILTIN_HOSTS = hashSetOf(
-        "doubleclick.net",
-        "googlesyndication.com",
-        "googleadservices.com",
-        "adservice.google.com",
-        "pagead2.googlesyndication.com",
-        "tpc.googlesyndication.com",
-        "fundingchoicesmessages.google.com",
-        "adnxs.com",
-        "adsrvr.org",
-        "amazon-adsystem.com",
-        "criteo.com",
-        "criteo.net",
-        "taboola.com",
-        "outbrain.com",
-        "pubmatic.com",
-        "rubiconproject.com",
-        "openx.net",
-        "casalemedia.com",
-        "indexww.com",
-        "smartadserver.com",
-        "media.net",
-        "revcontent.com",
-        "mgid.com",
-        "adblade.com",
-        "adroll.com",
-        "adform.net",
-        "adcolony.com",
-        "applovin.com",
-        "unityads.unity3d.com",
-        "vungle.com",
-        "inmobi.com",
-        "mopub.com",
-        "smaato.net",
-        "yieldmo.com",
-        "sharethrough.com",
-        "triplelift.com",
-        "33across.com",
-        "teads.tv",
-        "spotxchange.com",
-        "lijit.com",
-        "sovrn.com",
-        "bidswitch.net",
-        "contextweb.com",
-        "advertising.com",
-        "adtechus.com",
-        "moatads.com",
-        "iasds01.com",
-        "adsafeprotected.com",
-        "doubleverify.com",
-        "serving-sys.com",
-        "flashtalking.com",
-        "mathtag.com",
-        "turn.com",
-        "rlcdn.com",
-        "bluekai.com",
-        "demdex.net",
-        "krxd.net",
-        "exelator.com",
-        "agkn.com",
-        "tapad.com",
-        "liadm.com",
-        "crwdcntrl.net",
-        "id5-sync.com",
-        "3lift.com",
-
-        // Pop-under / Movie-site / Betting / Push Spam Networks
-        "popads.net",
-        "popcash.net",
-        "propellerads.com",
-        "propellerclick.com",
-        "exoclick.com",
-        "juicyads.com",
-        "trafficjunky.net",
-        "adsterra.com",
-        "adsterratools.com",
-        "highperformanceformat.com",
-        "profitabledisplaynetwork.com",
-        "topcreativeformat.com",
-        "hilltopads.net",
-        "clickadu.com",
-        "monetag.com",
-        "pushame.com",
-        "pushwelcome.com",
-        "onclickmax.com",
-        "onclickalgo.com",
-        "admaven.com",
-        "bidvertiser.com",
-        "zeroredirect1.com",
-        "realsrv.com",
-        "tsyndicate.com",
-        "adcash.com",
-        "acscdn.com",
-        "dtscout.com",
-        "adskeeper.com",
-        "adskeeper.co.uk",
-        "bidgear.com",
-        "galaksion.com",
-        "a-ads.com",
-        "trafficstars.com",
-        "clickadilla.com",
-        "histats.com",
-        "truepass.lk",
-        "truepass.io",
-        "melbet.com",
-        "1xbet.com",
-
-        // Trackers & Analytics
-        "google-analytics.com",
-        "googletagmanager.com",
-        "analytics.google.com",
-        "stats.g.doubleclick.net",
-        "connect.facebook.net",
-        "pixel.facebook.com",
-        "an.facebook.com",
-        "ads-twitter.com",
-        "analytics.twitter.com",
-        "static.ads-twitter.com",
-        "analytics.tiktok.com",
-        "ads.tiktok.com",
-        "tr.snapchat.com",
-        "sc-static.net",
-        "bat.bing.com",
-        "clarity.ms",
-        "hotjar.com",
-        "hotjar.io",
-        "fullstory.com",
-        "mixpanel.com",
-        "amplitude.com",
-        "segment.io",
-        "segment.com",
-        "scorecardresearch.com",
-        "quantserve.com",
-        "newrelic.com",
-        "nr-data.net",
-        "bugsnag.com",
-        "sentry.io",
-        "branch.io",
-        "app.link",
-        "adjust.com",
-        "appsflyer.com",
-        "onesignal.com",
-        "omtrdc.net",
-        "2o7.net",
-        "chartbeat.com",
-        "chartbeat.net",
-        "parsely.com",
-        "crazyegg.com",
-        "mouseflow.com",
-        "luckyorange.com",
-        "heapanalytics.com",
-        "kissmetrics.com",
-        "mc.yandex.ru",
-        "an.yandex.ru",
-
-        // Cryptominers
-        "coinhive.com",
-        "coin-hive.com",
-        "authedmine.com",
-        "cryptoloot.pro",
-        "crypto-loot.com",
-        "jsecoin.com",
-        "minero.cc",
-        "webminepool.com",
-        "monerominer.rocks"
-    )
-
     private val TRACKING_PARAMS = hashSetOf(
         "utm_source",
         "utm_medium",
@@ -338,7 +135,6 @@ object AdBlocker {
             rebuildCustomMatchersLocked()
         }
 
-        // Load cached dynamic hosts from local disk
         val cacheFile = File(ctx.filesDir, CACHE_FILENAME)
         if (cacheFile.exists() && cacheFile.length() > 0L) {
             val hosts = HashSet<String>(16384)
@@ -419,7 +215,7 @@ object AdBlocker {
     }
 
     fun getTotalActiveRuleCount(): Int {
-        return BUILTIN_HOSTS.size + dynamicHosts.size + customDomains.size + customKeywords.size
+        return dynamicHosts.size + customDomains.size + customKeywords.size
     }
 
     fun addManualRule(rawRule: String): Boolean {
@@ -553,22 +349,17 @@ object AdBlocker {
         }.getOrNull()
     }
 
-    // Supports hosts format (0.0.0.0 domain), ABP/AdGuard/OISD (||domain^), and plain domain lists
     private fun parseHostLine(rawLine: String): String? {
         var line = rawLine.trim()
         if (line.isEmpty()) return null
         val first = line[0]
         if (first == '#' || first == '!' || first == '[' || first == '@' || first == '/') return null
 
-        // Strip inline comments
         val hashIdx = line.indexOf('#')
         if (hashIdx != -1) line = line.substring(0, hashIdx).trim()
         if (line.isEmpty()) return null
-
-        // Ignore cosmetic rules
         if (line.contains("##") || line.contains("#@#")) return null
 
-        // ABP / AdGuard / OISD domain rule: ||example.com^ or ||example.com^$third-party
         if (line.startsWith("||")) {
             var candidate = line.substring(2)
             val endIdx = candidate.indexOfAny(charArrayOf('^', '/', '$', '*'))
@@ -576,19 +367,16 @@ object AdBlocker {
             return validateDomain(candidate)
         }
 
-        // Hosts file line: 0.0.0.0 example.com or 127.0.0.1 example.com
         if (line.startsWith("0.0.0.0") || line.startsWith("127.0.0.1") || line.startsWith("::1")) {
             val parts = line.split(Regex("\\s+"))
             if (parts.size >= 2) return validateDomain(parts[1])
             return null
         }
 
-        // Wildcard plain domain (*.example.com)
         if (line.startsWith("*.")) {
             return validateDomain(line.substring(2))
         }
 
-        // Plain domain list
         if (!line.contains(" ") && !line.contains("/") && !line.contains("$")) {
             return validateDomain(line)
         }
@@ -622,87 +410,49 @@ object AdBlocker {
     }
 
     private fun guessListName(url: String): String {
-        val low = url.lowercase()
-        return when {
-            low.contains("hagezi") -> "HaGeZi Blocklist"
-            low.contains("adguard") -> "AdGuard DNS Filter"
-            low.contains("oisd") -> "OISD Blocklist"
-            low.contains("stevenblack") -> "StevenBlack Hosts"
-            low.contains("pgl.yoyo.org") -> "Peter Lowe's Ad List"
-            low.contains("easylist") -> "EasyList"
-            else -> runCatching {
-                Uri.parse(url).host?.removePrefix("www.") ?: "Custom List"
-            }.getOrDefault("Custom List")
-        }
+        return runCatching {
+            val uri = Uri.parse(url)
+            val lastSeg = uri.lastPathSegment?.takeIf { it.isNotBlank() }
+            val host = uri.host?.removePrefix("www.")
+            when {
+                !host.isNullOrBlank() && !lastSeg.isNullOrBlank() -> "$host/$lastSeg"
+                !host.isNullOrBlank() -> host
+                else -> "Custom Blocklist"
+            }
+        }.getOrDefault("Custom Blocklist")
     }
 
-    private fun matchesHostSets(host: String): Boolean {
+    // Blocks ONLY using user-added blocklist URLs & user-added custom domains/keywords
+    fun shouldBlock(requestUri: Uri?, pageHost: String): Boolean {
+        if (requestUri == null) return false
+        val dyn = dynamicHosts
+        val customDom = customDomains
+        val customKw = customKeywords
+        if (dyn.isEmpty() && customDom.isEmpty() && customKw.isEmpty()) return false
+
+        val host = requestUri.host?.lowercase()?.removePrefix("www.") ?: return false
+        if (host.isEmpty()) return false
+
+        if (customDom.contains(host)) return true
+
+        if (customKw.isNotEmpty()) {
+            val fullUrlLower = requestUri.toString().lowercase()
+            for (kw in customKw) {
+                if (fullUrlLower.contains(kw)) return true
+            }
+        }
+
+        val cleanPageHost = pageHost.lowercase().removePrefix("www.")
+        if (cleanPageHost.isNotEmpty() && host == cleanPageHost) return false
+
         var candidate = host
         while (true) {
-            if (BUILTIN_HOSTS.contains(candidate) ||
-                dynamicHosts.contains(candidate) ||
-                customDomains.contains(candidate)
-            ) {
-                return true
-            }
+            if (dyn.contains(candidate) || customDom.contains(candidate)) return true
             val dot = candidate.indexOf('.')
             if (dot == -1 || dot == candidate.lastIndex) break
             candidate = candidate.substring(dot + 1)
         }
         return false
-    }
-
-    private fun matchesKeywordRules(fullUrlLower: String, pageHost: String): Boolean {
-        val cleanPage = pageHost.lowercase().removePrefix("www.")
-        if (cleanPage in SEARCH_ENGINE_HOSTS) return false
-        for (kw in AD_URL_KEYWORDS) {
-            if (fullUrlLower.contains(kw)) return true
-        }
-        for (kw in customKeywords) {
-            if (fullUrlLower.contains(kw)) return true
-        }
-        return false
-    }
-
-    // Sub-resource blocking (scripts, images, iframes, XHR)
-    fun shouldBlock(requestUri: Uri?, pageHost: String): Boolean {
-        if (requestUri == null) return false
-        val host = requestUri.host?.lowercase()?.removePrefix("www.") ?: return false
-        if (host.isEmpty()) return false
-
-        val fullUrlLower = requestUri.toString().lowercase()
-        val cleanPageHost = pageHost.lowercase().removePrefix("www.")
-
-        // Always block explicit user custom domains & betting/ad keywords even if self-hosted
-        if (customDomains.contains(host)) return true
-        if (matchesKeywordRules(fullUrlLower, cleanPageHost)) return true
-
-        // Keep normal first-party assets intact
-        if (cleanPageHost.isNotEmpty() && host == cleanPageHost) return false
-
-        return matchesHostSets(host)
-    }
-
-    // Main-frame navigation & popup blocking (blocks 1xlite-3074.pro / pop-under redirects)
-    fun shouldBlockNavigation(targetUri: Uri?, currentPageHost: String): Boolean {
-        if (targetUri == null) return false
-        val host = targetUri.host?.lowercase()?.removePrefix("www.") ?: return false
-        if (host.isEmpty()) return false
-
-        val cleanPage = currentPageHost.lowercase().removePrefix("www.")
-        if (cleanPage in SEARCH_ENGINE_HOSTS && host == cleanPage) return false
-
-        if (matchesHostSets(host)) return true
-
-        val fullUrlLower = targetUri.toString().lowercase()
-        if (matchesKeywordRules(fullUrlLower, cleanPage)) return true
-
-        return false
-    }
-
-    fun shouldBlockUrlString(rawUrl: String, currentPageHost: String): Boolean {
-        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return false
-        return shouldBlockNavigation(uri, currentPageHost)
     }
 
     fun emptyResponse(): WebResourceResponse {
