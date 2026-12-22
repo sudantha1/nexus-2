@@ -1,11 +1,17 @@
 package com.sudantha1.nexus
 
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.speech.RecognizerIntent
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
@@ -25,6 +31,7 @@ import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.ContextCompat
@@ -37,30 +44,48 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import com.sudantha1.nexus.data.BrowserStorage
 import com.sudantha1.nexus.databinding.ActivityMainBinding
 import com.sudantha1.nexus.databinding.DialogNexusConfirmBinding
 import com.sudantha1.nexus.model.BrowserTab
+import com.sudantha1.nexus.model.SearchEngine
+import com.sudantha1.nexus.model.SearchSuggestion
 import com.sudantha1.nexus.model.TabGroup
 import com.sudantha1.nexus.model.TabSection
+import com.sudantha1.nexus.ui.SearchEngineAdapter
+import com.sudantha1.nexus.ui.SearchEngineItem
+import com.sudantha1.nexus.ui.SearchSuggestionAdapter
 import com.sudantha1.nexus.ui.TabAdapter
 import com.sudantha1.nexus.ui.TabGroupAdapter
+import org.json.JSONArray
+import java.net.HttpURLConnection
+import java.net.URL
 import java.net.URLEncoder
+import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
-    private lateinit var webView: WebView
+    private lateinit var storage: BrowserStorage
     private lateinit var tabAdapter: TabAdapter
     private lateinit var groupAdapter: TabGroupAdapter
+    private lateinit var suggestionAdapter: SearchSuggestionAdapter
+    private lateinit var engineAdapter: SearchEngineAdapter
     private lateinit var backCallback: OnBackPressedCallback
+
+    // Live WebView pool (keeps each tab's state & scroll alive without reloading)
+    private val liveWebViews = LinkedHashMap<String, WebView>(16, 0.75f, true)
+    private val hibernatedStates = mutableMapOf<String, Bundle>()
 
     private val tabs = mutableListOf<BrowserTab>()
     private val recentClosedTabs = ArrayDeque<BrowserTab>()
     private val tabGroups = mutableListOf<TabGroup>()
     private val tabFavicons = mutableMapOf<String, Bitmap>()
     private val selectedTabIds = mutableSetOf<String>()
+    private val searchHistory = mutableListOf<String>()
 
     private var activeTabId: String = ""
+    private var defaultSearchEngine: SearchEngine = SearchEngine.GOOGLE
     private var currentSection: TabSection = TabSection.NORMAL
     private var activeGroupFilterId: String? = null
     private var tabSearchQuery: String = ""
@@ -69,9 +94,28 @@ class MainActivity : AppCompatActivity() {
     private var isGridMode: Boolean = false
     private var isPageLoading: Boolean = false
 
+    private val suggestExecutor = Executors.newSingleThreadExecutor()
+    @Volatile
+    private var latestSuggestQuery: String = ""
+
+    private val voiceSearchLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK) {
+            val spoken = result.data
+                ?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                ?.firstOrNull()
+                ?.trim()
+            if (!spoken.isNullOrEmpty()) {
+                binding.etSearchOverlay.setText(spoken)
+                submitSearchOrUrl(spoken)
+            }
+        }
+    }
+
     companion object {
-        private const val HOME_URL = "https://www.google.com"
         private const val MAX_RECENT_TABS = 25
+        private const val MAX_LIVE_WEBVIEWS = 12
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -84,19 +128,250 @@ class MainActivity : AppCompatActivity() {
         binding = ActivityMainBinding.inflate(layoutInflater)
         setContentView(binding.root)
 
+        storage = BrowserStorage(this)
+        defaultSearchEngine = storage.getDefaultEngine()
+        searchHistory.addAll(storage.loadSearchHistory())
+        tabGroups.addAll(storage.loadGroups())
+
+        // Ensure cookies persist properly for logins
+        CookieManager.getInstance().setAcceptCookie(true)
+
         enableHighRefreshRate()
         setupEdgeToEdgeInsets()
         setupPredictiveBack()
+        setupSearchOverlay()
         setupTabManager()
-        createAndAttachWebView()
         setupBottomBarControls()
 
-        val initialTab = BrowserTab(title = "Google", url = HOME_URL, isActive = true)
-        tabs.add(initialTab)
-        activeTabId = initialTab.id
-        applyPrivacyModeForActiveTab()
+        restoreOrCreateInitialTabs()
+    }
+
+    override fun onPause() {
+        super.onPause()
+        CookieManager.getInstance().flush()
+        persistState()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        CookieManager.getInstance().flush()
+        persistState()
+    }
+
+    private fun restoreOrCreateInitialTabs() {
+        val (savedTabs, savedActiveId) = storage.loadTabs()
+        if (savedTabs.isNotEmpty()) {
+            tabs.addAll(savedTabs)
+            activeTabId = savedTabs.firstOrNull { it.id == savedActiveId }?.id ?: savedTabs.last().id
+        } else {
+            val home = BrowserTab(
+                title = defaultSearchEngine.displayName,
+                url = defaultSearchEngine.homeUrl,
+                isActive = true
+            )
+            tabs.add(home)
+            activeTabId = home.id
+        }
+        activateTab(activeTabId)
+    }
+
+    private fun persistState() {
+        storage.saveTabsAndGroups(tabs, activeTabId, tabGroups)
+    }
+
+    private fun activeWebView(): WebView? = liveWebViews[activeTabId]
+
+    private fun getOrCreateWebView(tab: BrowserTab): WebView {
+        liveWebViews[tab.id]?.let { return it }
+
+        // Hibernate oldest inactive WebView if we exceed the live RAM cap
+        if (liveWebViews.size >= MAX_LIVE_WEBVIEWS) {
+            val victimId = liveWebViews.keys.firstOrNull { it != activeTabId && it != tab.id }
+            if (victimId != null) {
+                val victim = liveWebViews.remove(victimId)
+                if (victim != null) {
+                    val state = Bundle()
+                    victim.saveState(state)
+                    hibernatedStates[victimId] = state
+                    binding.webContainer.removeView(victim)
+                    victim.destroy()
+                }
+            }
+        }
+
+        val wv = buildWebViewForTab(tab)
+        liveWebViews[tab.id] = wv
+        binding.webContainer.addView(wv)
+
+        val savedBundle = hibernatedStates.remove(tab.id)
+        if (savedBundle != null) {
+            wv.restoreState(savedBundle)
+        } else {
+            wv.loadUrl(tab.url)
+        }
+        return wv
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun buildWebViewForTab(tab: BrowserTab): WebView {
+        val tabId = tab.id
+        val isIncognito = tab.isIncognito
+
+        return WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(Color.parseColor("#0B0D10"))
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            visibility = View.GONE
+
+            CookieManager.getInstance().setAcceptThirdPartyCookies(this, !isIncognito)
+
+            settings.apply {
+                javaScriptEnabled = true
+                domStorageEnabled = true
+                useWideViewPort = true
+                loadWithOverviewMode = true
+                setSupportZoom(true)
+                builtInZoomControls = true
+                displayZoomControls = false
+                mediaPlaybackRequiresUserGesture = false
+                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+                cacheMode = if (isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
+            }
+
+            webViewClient = object : WebViewClient() {
+                override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?
+                ): Boolean {
+                    val uri = request?.url ?: return false
+                    val scheme = uri.scheme?.lowercase() ?: return false
+                    if (scheme == "http" || scheme == "https") return false
+                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
+                    return true
+                }
+
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    if (!url.isNullOrBlank()) updateTabMeta(tabId, url = url)
+                    if (favicon != null) storeFaviconForTab(tabId, favicon)
+
+                    if (tabId == activeTabId) {
+                        isPageLoading = true
+                        binding.progressBar.isVisible = true
+                        binding.btnReload.setImageResource(R.drawable.ic_close)
+                        if (!url.isNullOrBlank()) {
+                            binding.tvUrlDomain.text = extractMainDomain(url)
+                        }
+                        updateNavButtons()
+                    }
+                }
+
+                override fun onPageFinished(view: WebView?, url: String?) {
+                    if (!url.isNullOrBlank()) {
+                        updateTabMeta(tabId, title = view?.title, url = url)
+                    }
+                    if (!isIncognito) {
+                        CookieManager.getInstance().flush()
+                        persistState()
+                    }
+                    if (tabId == activeTabId) {
+                        isPageLoading = false
+                        binding.progressBar.isVisible = false
+                        binding.btnReload.setImageResource(R.drawable.ic_refresh)
+                        val finalUrl = url ?: view?.url
+                        if (!finalUrl.isNullOrBlank()) {
+                            binding.tvUrlDomain.text = extractMainDomain(finalUrl)
+                        }
+                        updateNavButtons()
+                    }
+                }
+
+                override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?
+                ): Boolean {
+                    val currentUrl = tabs.firstOrNull { it.id == tabId }?.url
+                        ?: defaultSearchEngine.homeUrl
+                    liveWebViews.remove(tabId)
+                    runCatching {
+                        binding.webContainer.removeView(view)
+                        view?.destroy()
+                    }
+                    if (tabId == activeTabId) {
+                        val activeTab = tabs.firstOrNull { it.id == tabId } ?: return true
+                        val rebuilt = getOrCreateWebView(activeTab.copy(url = currentUrl))
+                        rebuilt.visibility = View.VISIBLE
+                        rebuilt.onResume()
+                    }
+                    return true
+                }
+            }
+
+            webChromeClient = object : WebChromeClient() {
+                override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    if (tabId == activeTabId) {
+                        binding.progressBar.progress = newProgress
+                        binding.progressBar.isVisible = newProgress in 1..99
+                    }
+                }
+
+                override fun onReceivedTitle(view: WebView?, title: String?) {
+                    if (!title.isNullOrBlank()) updateTabMeta(tabId, title = title)
+                }
+
+                override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
+                    if (icon != null) storeFaviconForTab(tabId, icon)
+                }
+            }
+        }
+    }
+
+    private fun activateTab(tabId: String) {
+        val target = tabs.firstOrNull { it.id == tabId } ?: return
+
+        // Pause & hide all other live WebViews without destroying or reloading them
+        liveWebViews.forEach { (id, wv) ->
+            if (id != tabId) {
+                wv.visibility = View.GONE
+                wv.onPause()
+            }
+        }
+
+        activeTabId = tabId
+        CookieManager.getInstance().setAcceptCookie(!target.isIncognito)
+
+        val wv = getOrCreateWebView(target)
+        wv.visibility = View.VISIBLE
+        wv.onResume()
+
+        val displayUrl = wv.url?.takeIf { it.isNotBlank() } ?: target.url
+        binding.tvUrlDomain.text = extractMainDomain(displayUrl)
+
+        isPageLoading = wv.progress in 1..99
+        binding.progressBar.isVisible = isPageLoading
+        binding.progressBar.progress = wv.progress
+        binding.btnReload.setImageResource(
+            if (isPageLoading) R.drawable.ic_close else R.drawable.ic_refresh
+        )
+
         refreshTabManagerUi()
-        webView.loadUrl(HOME_URL)
+        updateNavButtons()
+        persistState()
+    }
+
+    private fun extractMainDomain(rawUrl: String): String {
+        val cleaned = rawUrl.trim()
+        if (cleaned.isEmpty()) return defaultSearchEngine.domain
+        return runCatching {
+            val host = Uri.parse(cleaned).host
+            if (!host.isNullOrBlank()) {
+                host.removePrefix("www.")
+            } else {
+                cleaned
+            }
+        }.getOrDefault(cleaned)
     }
 
     private fun enableHighRefreshRate() {
@@ -131,6 +406,12 @@ class MainActivity : AppCompatActivity() {
                 right = systemBars.right,
                 bottom = bottomInset
             )
+            binding.searchOverlayRoot.updatePadding(
+                left = systemBars.left,
+                top = systemBars.top,
+                right = systemBars.right,
+                bottom = bottomInset
+            )
             binding.tabManagerRoot.updatePadding(
                 left = systemBars.left,
                 top = systemBars.top,
@@ -146,6 +427,8 @@ class MainActivity : AppCompatActivity() {
         backCallback = object : OnBackPressedCallback(false) {
             override fun handleOnBackPressed() {
                 when {
+                    binding.enginePickerScrim.isVisible -> binding.enginePickerScrim.isVisible = false
+                    binding.searchOverlayScreen.isVisible -> setSearchOverlayVisible(false)
                     binding.tabMenuScrim.isVisible -> binding.tabMenuScrim.isVisible = false
                     isTabSearchMode -> exitTabSearchMode()
                     isSelectionMode -> exitSelectionMode()
@@ -154,7 +437,7 @@ class MainActivity : AppCompatActivity() {
                         refreshTabManagerUi()
                     }
                     binding.tabManagerScreen.isVisible -> setTabManagerVisible(false)
-                    webView.canGoBack() -> webView.goBack()
+                    activeWebView()?.canGoBack() == true -> activeWebView()?.goBack()
                     else -> {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
@@ -167,138 +450,277 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateBackCallbackState() {
-        backCallback.isEnabled = binding.tabManagerScreen.isVisible ||
-            (::webView.isInitialized && webView.canGoBack())
-    }
-
-    @SuppressLint("SetJavaScriptEnabled")
-    private fun createAndAttachWebView() {
-        binding.webContainer.removeAllViews()
-        webView = WebView(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT
-            )
-            setBackgroundColor(Color.parseColor("#0B0D10"))
-            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
-
-            settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                useWideViewPort = true
-                loadWithOverviewMode = true
-                setSupportZoom(true)
-                builtInZoomControls = true
-                displayZoomControls = false
-                mediaPlaybackRequiresUserGesture = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            }
-
-            webViewClient = object : WebViewClient() {
-                override fun shouldOverrideUrlLoading(
-                    view: WebView?,
-                    request: WebResourceRequest?
-                ): Boolean {
-                    val uri = request?.url ?: return false
-                    val scheme = uri.scheme?.lowercase() ?: return false
-                    if (scheme == "http" || scheme == "https") return false
-                    runCatching { startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-                    return true
-                }
-
-                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                    isPageLoading = true
-                    binding.progressBar.isVisible = true
-                    binding.btnReload.setImageResource(R.drawable.ic_close)
-                    if (!url.isNullOrBlank()) {
-                        updateActiveTab(url = url)
-                        if (!binding.urlInput.hasFocus()) binding.urlInput.setText(url)
-                    }
-                    if (favicon != null) storeFaviconForActiveTab(favicon)
-                    updateNavButtons()
-                }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                    isPageLoading = false
-                    binding.progressBar.isVisible = false
-                    binding.btnReload.setImageResource(R.drawable.ic_refresh)
-                    if (!url.isNullOrBlank()) {
-                        updateActiveTab(title = view?.title, url = url)
-                        if (!binding.urlInput.hasFocus()) binding.urlInput.setText(url)
-                    }
-                    updateNavButtons()
-                }
-
-                override fun onRenderProcessGone(
-                    view: WebView?,
-                    detail: RenderProcessGoneDetail?
-                ): Boolean {
-                    val currentUrl = tabs.firstOrNull { it.id == activeTabId }?.url ?: HOME_URL
-                    runCatching {
-                        binding.webContainer.removeAllViews()
-                        view?.destroy()
-                    }
-                    createAndAttachWebView()
-                    applyPrivacyModeForActiveTab()
-                    webView.loadUrl(currentUrl)
-                    return true
-                }
-            }
-
-            webChromeClient = object : WebChromeClient() {
-                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                    binding.progressBar.progress = newProgress
-                    binding.progressBar.isVisible = newProgress in 1..99
-                }
-
-                override fun onReceivedTitle(view: WebView?, title: String?) {
-                    if (!title.isNullOrBlank()) updateActiveTab(title = title)
-                }
-
-                override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
-                    if (icon != null) storeFaviconForActiveTab(icon)
-                }
-            }
-        }
-        binding.webContainer.addView(webView)
-    }
-
-    private fun storeFaviconForActiveTab(icon: Bitmap) {
-        val id = activeTabId
-        if (id.isBlank()) return
-        tabFavicons[id] = icon
-        val idx = tabs.indexOfFirst { it.id == id }
-        if (idx != -1) {
-            tabs[idx] = tabs[idx].copy(faviconVersion = tabs[idx].faviconVersion + 1)
-            if (binding.tabManagerScreen.isVisible) refreshTabManagerUi()
-        }
+        backCallback.isEnabled = binding.searchOverlayScreen.isVisible ||
+            binding.tabManagerScreen.isVisible ||
+            (activeWebView()?.canGoBack() == true)
     }
 
     private fun setupBottomBarControls() {
-        binding.btnBack.setOnClickListener { if (webView.canGoBack()) webView.goBack() }
-        binding.btnForward.setOnClickListener { if (webView.canGoForward()) webView.goForward() }
+        binding.btnBack.setOnClickListener {
+            if (activeWebView()?.canGoBack() == true) activeWebView()?.goBack()
+        }
+        binding.btnForward.setOnClickListener {
+            if (activeWebView()?.canGoForward() == true) activeWebView()?.goForward()
+        }
         binding.btnReload.setOnClickListener {
-            if (isPageLoading) webView.stopLoading() else webView.reload()
+            val wv = activeWebView() ?: return@setOnClickListener
+            if (isPageLoading) wv.stopLoading() else wv.reload()
+        }
+        binding.tvUrlDomain.setOnClickListener {
+            setSearchOverlayVisible(true)
         }
         binding.btnTabsContainer.setOnClickListener {
             val active = tabs.firstOrNull { it.id == activeTabId }
             currentSection = if (active?.isIncognito == true) TabSection.INCOGNITO else TabSection.NORMAL
             setTabManagerVisible(true)
         }
+    }
 
-        binding.urlInput.setOnEditorActionListener { _, actionId, event ->
+    // ==================== Search Overlay & Default Engine Picker ====================
+
+    private fun setupSearchOverlay() {
+        suggestionAdapter = SearchSuggestionAdapter(
+            onSelect = { item ->
+                submitSearchOrUrl(item.query)
+            },
+            onInsert = { item ->
+                binding.etSearchOverlay.setText(item.query)
+                binding.etSearchOverlay.setSelection(item.query.length)
+            }
+        )
+
+        binding.rvSearchSuggestions.apply {
+            layoutManager = LinearLayoutManager(this@MainActivity).apply {
+                stackFromEnd = true
+            }
+            adapter = suggestionAdapter
+            itemAnimator = null
+        }
+
+        engineAdapter = SearchEngineAdapter { selectedEngine ->
+            defaultSearchEngine = selectedEngine
+            storage.saveDefaultEngine(selectedEngine)
+            updateSearchEngineUi()
+            binding.enginePickerScrim.isVisible = false
+            Toast.makeText(
+                this,
+                "Default search: ${selectedEngine.displayName}",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        binding.rvSearchEngines.apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            adapter = engineAdapter
+            itemAnimator = null
+        }
+
+        updateSearchEngineUi()
+
+        binding.btnSearchEnginePicker.setOnClickListener {
+            hideKeyboard(binding.etSearchOverlay)
+            updateSearchEngineUi()
+            binding.enginePickerScrim.isVisible = true
+            updateBackCallbackState()
+        }
+        binding.enginePickerScrim.setOnClickListener {
+            binding.enginePickerScrim.isVisible = false
+            updateBackCallbackState()
+        }
+
+        binding.btnCopyUrl.setOnClickListener {
+            val fullUrl = currentActiveUrl()
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("URL", fullUrl))
+            Toast.makeText(this, "Link copied", Toast.LENGTH_SHORT).show()
+        }
+
+        binding.btnEditUrl.setOnClickListener {
+            val fullUrl = currentActiveUrl()
+            binding.etSearchOverlay.setText(fullUrl)
+            binding.etSearchOverlay.selectAll()
+            binding.etSearchOverlay.requestFocus()
+            showKeyboard(binding.etSearchOverlay)
+        }
+
+        binding.btnClearSearchInput.setOnClickListener {
+            binding.etSearchOverlay.setText("")
+        }
+
+        binding.btnVoiceSearch.setOnClickListener {
+            val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                putExtra(
+                    RecognizerIntent.EXTRA_LANGUAGE_MODEL,
+                    RecognizerIntent.LANGUAGE_MODEL_FREE_FORM
+                )
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to search")
+            }
+            runCatching {
+                voiceSearchLauncher.launch(intent)
+            }.onFailure {
+                Toast.makeText(this, "Voice search unavailable", Toast.LENGTH_SHORT).show()
+            }
+        }
+
+        binding.etSearchOverlay.doAfterTextChanged { editable ->
+            val q = editable?.toString().orEmpty()
+            val hasText = q.isNotBlank()
+            binding.btnClearSearchInput.isVisible = hasText
+            binding.btnVoiceSearch.isVisible = !hasText
+            refreshSearchSuggestions(q.trim())
+        }
+
+        binding.etSearchOverlay.setOnEditorActionListener { _, actionId, event ->
             val isEnter = event?.keyCode == KeyEvent.KEYCODE_ENTER &&
                 event.action == KeyEvent.ACTION_DOWN
             if (actionId == EditorInfo.IME_ACTION_GO || isEnter) {
-                loadUserInput(binding.urlInput.text.toString())
-                hideKeyboard(binding.urlInput)
-                binding.urlInput.clearFocus()
+                submitSearchOrUrl(binding.etSearchOverlay.text.toString())
                 true
             } else {
                 false
             }
         }
     }
+
+    private fun updateSearchEngineUi() {
+        binding.ivActiveEngineLogo.setImageResource(defaultSearchEngine.iconRes)
+        val items = SearchEngine.entries.map {
+            SearchEngineItem(engine = it, isSelected = it == defaultSearchEngine)
+        }
+        engineAdapter.submitList(items)
+    }
+
+    private fun currentActiveUrl(): String {
+        return activeWebView()?.url?.takeIf { it.isNotBlank() }
+            ?: tabs.firstOrNull { it.id == activeTabId }?.url
+            ?: defaultSearchEngine.homeUrl
+    }
+
+    private fun setSearchOverlayVisible(visible: Boolean) {
+        binding.searchOverlayScreen.isVisible = visible
+        binding.enginePickerScrim.isVisible = false
+        if (visible) {
+            val fullUrl = currentActiveUrl()
+            binding.currentPageStrip.isVisible = fullUrl.isNotBlank()
+            binding.tvCurrentFullUrl.text = fullUrl
+
+            binding.etSearchOverlay.setText("")
+            binding.btnClearSearchInput.isVisible = false
+            binding.btnVoiceSearch.isVisible = true
+            refreshSearchSuggestions("")
+
+            binding.etSearchOverlay.requestFocus()
+            showKeyboard(binding.etSearchOverlay)
+        } else {
+            hideKeyboard(binding.etSearchOverlay)
+            binding.etSearchOverlay.clearFocus()
+        }
+        updateBackCallbackState()
+    }
+
+    private fun refreshSearchSuggestions(query: String) {
+        latestSuggestQuery = query
+
+        // 1. Immediate local history list (oldest top -> newest bottom near thumb)
+        val matchingHistory = if (query.isBlank()) {
+            searchHistory.take(12)
+        } else {
+            searchHistory.filter { it.contains(query, ignoreCase = true) }.take(8)
+        }
+
+        val localList = matchingHistory
+            .reversed()
+            .map { q -> SearchSuggestion(id = "h_$q", query = q, isHistory = true) }
+
+        suggestionAdapter.submitList(localList)
+        binding.tvNoSearchHistory.isVisible = localList.isEmpty() && query.isBlank()
+
+        // 2. Async live search suggestions on background thread (StrictMode safe)
+        if (query.length >= 2 && !looksLikeUrl(query)) {
+            suggestExecutor.execute {
+                val remote = fetchLiveSuggestions(query)
+                if (query != latestSuggestQuery || remote.isEmpty()) return@execute
+                runOnUiThread {
+                    if (!binding.searchOverlayScreen.isVisible || query != latestSuggestQuery) return@runOnUiThread
+                    val combined = mutableListOf<SearchSuggestion>()
+                    val seen = mutableSetOf<String>()
+                    remote.take(6).forEach { s ->
+                        if (seen.add(s.lowercase())) {
+                            combined.add(SearchSuggestion(id = "s_$s", query = s, isHistory = false))
+                        }
+                    }
+                    matchingHistory.take(5).reversed().forEach { h ->
+                        if (seen.add(h.lowercase())) {
+                            combined.add(SearchSuggestion(id = "h_$h", query = h, isHistory = true))
+                        }
+                    }
+                    suggestionAdapter.submitList(combined)
+                    binding.tvNoSearchHistory.isVisible = combined.isEmpty()
+                }
+            }
+        }
+    }
+
+    private fun fetchLiveSuggestions(query: String): List<String> {
+        return runCatching {
+            val encoded = URLEncoder.encode(query, "UTF-8")
+            val endpoint = "https://suggestqueries.google.com/complete/search?client=firefox&q=$encoded"
+            val conn = (URL(endpoint).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 2000
+                readTimeout = 2000
+                requestMethod = "GET"
+            }
+            try {
+                if (conn.responseCode != 200) return emptyList()
+                val body = conn.inputStream.bufferedReader().use { it.readText() }
+                val root = JSONArray(body)
+                val suggestions = root.optJSONArray(1) ?: return emptyList()
+                val out = mutableListOf<String>()
+                for (i in 0 until suggestions.length()) {
+                    val s = suggestions.optString(i).trim()
+                    if (s.isNotEmpty()) out.add(s)
+                }
+                out
+            } finally {
+                conn.disconnect()
+            }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun looksLikeUrl(input: String): Boolean {
+        return input.startsWith("http://") ||
+            input.startsWith("https://") ||
+            (input.contains(".") && !input.contains(" "))
+    }
+
+    private fun submitSearchOrUrl(raw: String) {
+        val input = raw.trim()
+        if (input.isEmpty()) return
+
+        val activeTab = tabs.firstOrNull { it.id == activeTabId }
+        val isIncognito = activeTab?.isIncognito == true
+
+        val targetUrl = when {
+            input.startsWith("http://") || input.startsWith("https://") -> input
+            input.contains(".") && !input.contains(" ") -> "https://$input"
+            else -> {
+                if (!isIncognito) recordSearchHistory(input)
+                defaultSearchEngine.searchUrlPrefix + URLEncoder.encode(input, "UTF-8")
+            }
+        }
+
+        setSearchOverlayVisible(false)
+        activeWebView()?.loadUrl(targetUrl)
+    }
+
+    private fun recordSearchHistory(query: String) {
+        searchHistory.removeAll { it.equals(query, ignoreCase = true) }
+        searchHistory.add(0, query)
+        while (searchHistory.size > 40) searchHistory.removeAt(searchHistory.lastIndex)
+        storage.saveSearchHistory(searchHistory)
+    }
+
+    // ==================== Full-Screen Tab Manager ====================
 
     private fun setupTabManager() {
         tabAdapter = TabAdapter(
@@ -307,7 +729,7 @@ class MainActivity : AppCompatActivity() {
                 if (isSelectionMode) {
                     toggleTabSelection(tab.id)
                 } else {
-                    switchToTab(tab.id)
+                    activateTab(tab.id)
                     setTabManagerVisible(false)
                 }
             },
@@ -330,6 +752,7 @@ class MainActivity : AppCompatActivity() {
                         tabs[i] = tabs[i].copy(groupId = null, groupName = null)
                     }
                 }
+                persistState()
                 refreshTabManagerUi()
             }
         )
@@ -346,7 +769,6 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
-        // Smooth Swipe-to-Close in List Mode
         val swipeHelper = ItemTouchHelper(object : ItemTouchHelper.SimpleCallback(
             0,
             ItemTouchHelper.LEFT or ItemTouchHelper.RIGHT
@@ -379,12 +801,10 @@ class MainActivity : AppCompatActivity() {
             itemAnimator = null
         }
 
-        // Top Segmented Switcher
         binding.segNormal.setOnClickListener { switchSection(TabSection.NORMAL) }
         binding.segIncognito.setOnClickListener { switchSection(TabSection.INCOGNITO) }
         binding.segGroups.setOnClickListener { switchSection(TabSection.GROUPS) }
 
-        // Search Bar
         binding.btnTabSearch.setOnClickListener { enterTabSearchMode() }
         binding.btnCloseTabSearch.setOnClickListener { exitTabSearchMode() }
         binding.btnClearTabSearch.setOnClickListener { binding.etTabSearch.setText("") }
@@ -393,7 +813,6 @@ class MainActivity : AppCompatActivity() {
             refreshTabManagerUi()
         }
 
-        // Multi-Select Controls
         binding.btnCancelSelect.setOnClickListener { exitSelectionMode() }
         binding.btnSelectGroup.setOnClickListener {
             if (selectedTabIds.isNotEmpty()) {
@@ -404,21 +823,19 @@ class MainActivity : AppCompatActivity() {
             val idsToClose = selectedTabIds.toList()
             exitSelectionMode()
             idsToClose.forEach { closeTab(it, silent = true) }
+            persistState()
             refreshTabManagerUi()
         }
 
-        // Active Group Filter
         binding.btnClearGroupFilter.setOnClickListener {
             activeGroupFilterId = null
             refreshTabManagerUi()
         }
 
-        // Jump to top
         binding.btnScrollTop.setOnClickListener {
             binding.rvTabs.smoothScrollToPosition(0)
         }
 
-        // Bottom 5 Controls
         binding.btnToggleLayout.setOnClickListener { toggleLayoutMode() }
         binding.btnCleanData.setOnClickListener { showDeleteBrowsingDataDialog() }
         binding.btnNewTabCenter.setOnClickListener {
@@ -431,7 +848,6 @@ class MainActivity : AppCompatActivity() {
         binding.btnReturnToTab.setOnClickListener { setTabManagerVisible(false) }
         binding.btnCloseAllTabs.setOnClickListener { showCloseAllTabsDialog() }
 
-        // Overflow 3-dot Menu
         binding.btnTabMore.setOnClickListener { binding.tabMenuScrim.isVisible = true }
         binding.tabMenuScrim.setOnClickListener { binding.tabMenuScrim.isVisible = false }
 
@@ -496,8 +912,7 @@ class MainActivity : AppCompatActivity() {
         binding.tabTopSelectRow.isVisible = false
         binding.tabTopSearchRow.isVisible = true
         binding.etTabSearch.requestFocus()
-        val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
-        imm.showSoftInput(binding.etTabSearch, InputMethodManager.SHOW_IMPLICIT)
+        showKeyboard(binding.etTabSearch)
         updateBackCallbackState()
     }
 
@@ -546,8 +961,6 @@ class MainActivity : AppCompatActivity() {
         binding.tabManagerScreen.isVisible = visible
         binding.tabMenuScrim.isVisible = false
         if (visible) {
-            hideKeyboard(binding.urlInput)
-            binding.urlInput.clearFocus()
             refreshTabManagerUi()
         } else {
             exitTabSearchMode()
@@ -556,10 +969,14 @@ class MainActivity : AppCompatActivity() {
         updateBackCallbackState()
     }
 
-    private fun openNewTab(incognito: Boolean, groupId: String? = null, url: String = HOME_URL) {
+    private fun openNewTab(
+        incognito: Boolean,
+        groupId: String? = null,
+        url: String = defaultSearchEngine.homeUrl
+    ) {
         val group = tabGroups.firstOrNull { it.id == groupId }
         val newTab = BrowserTab(
-            title = if (url == HOME_URL) "Google" else url,
+            title = if (url == defaultSearchEngine.homeUrl) defaultSearchEngine.displayName else url,
             url = url,
             isActive = true,
             isIncognito = incognito,
@@ -567,30 +984,15 @@ class MainActivity : AppCompatActivity() {
             groupName = group?.name
         )
         tabs.add(newTab)
-        switchToTab(newTab.id)
+        activateTab(newTab.id)
         setTabManagerVisible(false)
     }
 
-    private fun switchToTab(tabId: String) {
-        val target = tabs.firstOrNull { it.id == tabId } ?: return
-        activeTabId = tabId
-        applyPrivacyModeForActiveTab()
-        refreshTabManagerUi()
-        binding.urlInput.setText(target.url)
-        webView.loadUrl(target.url)
-    }
-
-    private fun applyPrivacyModeForActiveTab() {
-        val active = tabs.firstOrNull { it.id == activeTabId }
-        val isIncognito = active?.isIncognito == true
-        CookieManager.getInstance().setAcceptCookie(!isIncognito)
-        if (::webView.isInitialized) {
-            webView.settings.cacheMode = if (isIncognito) {
-                WebSettings.LOAD_NO_CACHE
-            } else {
-                WebSettings.LOAD_DEFAULT
-            }
-        }
+    private fun destroyTabWebView(tabId: String) {
+        hibernatedStates.remove(tabId)
+        val wv = liveWebViews.remove(tabId) ?: return
+        binding.webContainer.removeView(wv)
+        wv.destroy()
     }
 
     private fun closeTab(tabId: String, silent: Boolean = false) {
@@ -600,27 +1002,29 @@ class MainActivity : AppCompatActivity() {
             while (recentClosedTabs.size > MAX_RECENT_TABS) recentClosedTabs.removeLast()
         }
         tabFavicons.remove(tabId)
+        destroyTabWebView(tabId)
+
         val wasActive = tabId == activeTabId
         val wasIncognito = removed.isIncognito
         tabs.removeAll { it.id == tabId }
 
-        if (wasIncognito && tabs.none { it.isIncognito }) {
-            webView.clearCache(true)
-            webView.clearFormData()
-        }
-
         if (tabs.isEmpty()) {
-            val fresh = BrowserTab(title = "Google", url = HOME_URL, isActive = true)
+            val fresh = BrowserTab(
+                title = defaultSearchEngine.displayName,
+                url = defaultSearchEngine.homeUrl,
+                isActive = true
+            )
             tabs.add(fresh)
-            activeTabId = fresh.id
-            applyPrivacyModeForActiveTab()
-            webView.loadUrl(HOME_URL)
+            activateTab(fresh.id)
         } else if (wasActive) {
             val fallback = tabs.lastOrNull { it.isIncognito == wasIncognito } ?: tabs.last()
-            switchToTab(fallback.id)
+            activateTab(fallback.id)
         }
 
-        if (!silent) refreshTabManagerUi()
+        if (!silent) {
+            persistState()
+            refreshTabManagerUi()
+        }
     }
 
     private fun showCloseAllTabsDialog() {
@@ -634,12 +1038,12 @@ class MainActivity : AppCompatActivity() {
 
         showGlassConfirmDialog(title, msg) {
             if (isIncognitoSection) {
-                tabs.filter { it.isIncognito }.forEach { tabFavicons.remove(it.id) }
+                tabs.filter { it.isIncognito }.forEach {
+                    tabFavicons.remove(it.id)
+                    destroyTabWebView(it.id)
+                }
                 tabs.removeAll { it.isIncognito }
-                webView.clearCache(true)
-                webView.clearFormData()
             } else {
-                // Archive grouped tabs so groups can be reopened later
                 for (i in tabGroups.indices) {
                     val g = tabGroups[i]
                     val groupTabs = tabs.filter { !it.isIncognito && it.groupId == g.id }
@@ -654,22 +1058,26 @@ class MainActivity : AppCompatActivity() {
                 normalTabs.forEach { tab ->
                     recentClosedTabs.addFirst(tab.copy(isActive = false, isSelected = false))
                     tabFavicons.remove(tab.id)
+                    destroyTabWebView(tab.id)
                 }
                 while (recentClosedTabs.size > MAX_RECENT_TABS) recentClosedTabs.removeLast()
                 tabs.removeAll { !it.isIncognito }
             }
 
             if (tabs.isEmpty()) {
-                val fresh = BrowserTab(title = "Google", url = HOME_URL, isActive = true)
+                val fresh = BrowserTab(
+                    title = defaultSearchEngine.displayName,
+                    url = defaultSearchEngine.homeUrl,
+                    isActive = true
+                )
                 tabs.add(fresh)
-                activeTabId = fresh.id
-                applyPrivacyModeForActiveTab()
-                webView.loadUrl(HOME_URL)
+                activateTab(fresh.id)
             } else if (tabs.none { it.id == activeTabId }) {
-                switchToTab(tabs.last().id)
+                activateTab(tabs.last().id)
             }
 
             activeGroupFilterId = null
+            persistState()
             refreshTabManagerUi()
         }
     }
@@ -677,15 +1085,19 @@ class MainActivity : AppCompatActivity() {
     private fun showDeleteBrowsingDataDialog() {
         showGlassConfirmDialog(
             title = "Delete browsing data?",
-            message = "This will clear WebView cache, cookies, site storage, and recently closed tabs."
+            message = "This will clear cache, cookies, saved logins, search history, and recent tabs."
         ) {
-            webView.clearCache(true)
-            webView.clearHistory()
-            webView.clearFormData()
+            liveWebViews.values.forEach { wv ->
+                wv.clearCache(true)
+                wv.clearHistory()
+                wv.clearFormData()
+            }
             CookieManager.getInstance().removeAllCookies(null)
             CookieManager.getInstance().flush()
             WebStorage.getInstance().deleteAllData()
             recentClosedTabs.clear()
+            searchHistory.clear()
+            storage.saveSearchHistory(emptyList())
             Toast.makeText(this, "Browsing data cleared", Toast.LENGTH_SHORT).show()
         }
     }
@@ -695,7 +1107,8 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, "No recently closed tabs", Toast.LENGTH_SHORT).show()
             return
         }
-        val items = recentClosedTabs.map { "${it.title.ifBlank { "Untitled" }}\n${it.displayHost()}" }
+        val items = recentClosedTabs
+            .map { "${it.title.ifBlank { "Untitled" }}\n${it.displayHost()}" }
             .toTypedArray()
 
         AlertDialog.Builder(this)
@@ -731,6 +1144,7 @@ class MainActivity : AppCompatActivity() {
                     }
                     exitSelectionMode()
                 }
+                persistState()
                 refreshTabManagerUi()
             }
             .setNegativeButton("Cancel", null)
@@ -744,7 +1158,6 @@ class MainActivity : AppCompatActivity() {
             currentSection = TabSection.NORMAL
             refreshTabManagerUi()
         } else if (group.closedTabs.isNotEmpty()) {
-            // Reopen closed group tabs
             val reopened = group.closedTabs.map {
                 it.copy(groupId = group.id, groupName = group.name, isActive = false)
             }
@@ -753,6 +1166,7 @@ class MainActivity : AppCompatActivity() {
             if (idx != -1) tabGroups[idx] = group.copy(closedTabs = emptyList())
             activeGroupFilterId = group.id
             currentSection = TabSection.NORMAL
+            persistState()
             refreshTabManagerUi()
             Toast.makeText(this, "Reopened ${group.name}", Toast.LENGTH_SHORT).show()
         } else {
@@ -778,15 +1192,24 @@ class MainActivity : AppCompatActivity() {
         dialog.show()
     }
 
-    private fun updateActiveTab(title: String? = null, url: String? = null) {
-        val index = tabs.indexOfFirst { it.id == activeTabId }
+    private fun storeFaviconForTab(tabId: String, icon: Bitmap) {
+        tabFavicons[tabId] = icon
+        val idx = tabs.indexOfFirst { it.id == tabId }
+        if (idx != -1) {
+            tabs[idx] = tabs[idx].copy(faviconVersion = tabs[idx].faviconVersion + 1)
+            if (binding.tabManagerScreen.isVisible) refreshTabManagerUi()
+        }
+    }
+
+    private fun updateTabMeta(tabId: String, title: String? = null, url: String? = null) {
+        val index = tabs.indexOfFirst { it.id == tabId }
         if (index != -1) {
             val current = tabs[index]
             tabs[index] = current.copy(
                 title = title?.takeIf { it.isNotBlank() } ?: current.title,
                 url = url?.takeIf { it.isNotBlank() } ?: current.url
             )
-            refreshTabManagerUi()
+            if (binding.tabManagerScreen.isVisible) refreshTabManagerUi()
         }
     }
 
@@ -794,7 +1217,6 @@ class MainActivity : AppCompatActivity() {
         val normalCount = tabs.count { !it.isIncognito }
         val incognitoCount = tabs.count { it.isIncognito }
 
-        // Sync active & selection flags
         for (i in tabs.indices) {
             val t = tabs[i]
             tabs[i] = t.copy(
@@ -803,7 +1225,6 @@ class MainActivity : AppCompatActivity() {
             )
         }
 
-        // Update counts
         val activeTabIsIncognito = tabs.firstOrNull { it.id == activeTabId }?.isIncognito == true
         binding.tvTabCount.text = (if (activeTabIsIncognito) incognitoCount else normalCount).toString()
         binding.tvSegNormalCount.text = normalCount.toString()
@@ -812,7 +1233,6 @@ class MainActivity : AppCompatActivity() {
             else -> normalCount.toString()
         }
 
-        // Update section pill highlight & subtle background
         binding.segNormal.setBackgroundResource(
             if (currentSection == TabSection.NORMAL) R.drawable.bg_segmented_active else 0
         )
@@ -829,7 +1249,6 @@ class MainActivity : AppCompatActivity() {
         )
         binding.tabManagerScreen.setBackgroundColor(bgColor)
 
-        // Group filter banner
         val activeGroup = tabGroups.firstOrNull { it.id == activeGroupFilterId }
         binding.groupFilterBanner.isVisible =
             currentSection == TabSection.NORMAL && activeGroup != null
@@ -880,21 +1299,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun loadUserInput(raw: String) {
-        val input = raw.trim()
-        if (input.isEmpty()) return
-        val url = when {
-            input.startsWith("http://") || input.startsWith("https://") -> input
-            input.contains(".") && !input.contains(" ") -> "https://$input"
-            else -> "https://www.google.com/search?q=${URLEncoder.encode(input, "UTF-8")}"
-        }
-        webView.loadUrl(url)
+    private fun updateNavButtons() {
+        val wv = activeWebView()
+        binding.btnBack.alpha = if (wv?.canGoBack() == true) 1.0f else 0.35f
+        binding.btnForward.alpha = if (wv?.canGoForward() == true) 1.0f else 0.35f
+        updateBackCallbackState()
     }
 
-    private fun updateNavButtons() {
-        binding.btnBack.alpha = if (webView.canGoBack()) 1.0f else 0.35f
-        binding.btnForward.alpha = if (webView.canGoForward()) 1.0f else 0.35f
-        updateBackCallbackState()
+    private fun showKeyboard(view: View) {
+        val imm = getSystemService(INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.showSoftInput(view, InputMethodManager.SHOW_IMPLICIT)
     }
 
     private fun hideKeyboard(view: View) {
@@ -903,8 +1317,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        CookieManager.getInstance().flush()
+        persistState()
+        suggestExecutor.shutdownNow()
         binding.webContainer.removeAllViews()
-        if (::webView.isInitialized) webView.destroy()
+        liveWebViews.values.forEach { it.destroy() }
+        liveWebViews.clear()
         super.onDestroy()
     }
 }
