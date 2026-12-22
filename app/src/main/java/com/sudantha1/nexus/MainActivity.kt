@@ -44,6 +44,8 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import com.sudantha1.nexus.data.BrowserStorage
 import com.sudantha1.nexus.data.EngineIconLoader
 import com.sudantha1.nexus.databinding.ActivityMainBinding
@@ -219,17 +221,16 @@ class MainActivity : AppCompatActivity() {
             artist: String?,
             artworkUrl: String?,
             host: String?,
-            isPlaying: Boolean
+            isPlaying: Boolean,
+            isSubFrame: Boolean
         ) {
             runOnUiThread {
                 if (isDestroyed) return@runOnUiThread
                 val tab = tabs.firstOrNull { it.id == tabId } ?: return@runOnUiThread
                 val activeMediaTab = MediaController.activeMediaTabId
 
-                // Ignore paused updates from non-active media tabs
                 if (!isPlaying && activeMediaTab != tabId) return@runOnUiThread
 
-                // If another tab was playing, pause it so only one tab plays at a time
                 if (isPlaying && activeMediaTab != null && activeMediaTab != tabId) {
                     liveWebViews[activeMediaTab]?.apply {
                         keepAliveInBackground = false
@@ -239,12 +240,35 @@ class MainActivity : AppCompatActivity() {
 
                 liveWebViews[tabId]?.keepAliveInBackground = true
 
+                val cleanTabTitle = tab.title
+                    .removeSuffix(" - YouTube")
+                    .removeSuffix(" - YouTube Music")
+                    .trim()
+                val rawTitle = title?.trim().orEmpty()
+                val resolvedTitle = when {
+                    rawTitle.isBlank() ||
+                        rawTitle.equals("Playing media", ignoreCase = true) ||
+                        (isSubFrame && rawTitle.equals(host.orEmpty(), ignoreCase = true)) ->
+                        cleanTabTitle.ifBlank { "Playing media" }
+                    else -> rawTitle
+                }
+
+                val resolvedHost = if (isSubFrame) {
+                    tab.displayHost()
+                } else {
+                    host?.takeIf { it.isNotBlank() } ?: tab.displayHost()
+                }
+
+                val resolvedArtist = artist?.takeIf {
+                    it.isNotBlank() && (!isSubFrame || !it.equals(host.orEmpty(), ignoreCase = true))
+                } ?: resolvedHost
+
                 val state = MediaState(
                     tabId = tabId,
-                    title = title?.takeIf { it.isNotBlank() } ?: tab.title.ifBlank { "Playing media" },
-                    artist = artist?.takeIf { it.isNotBlank() } ?: tab.displayHost(),
+                    title = resolvedTitle,
+                    artist = resolvedArtist,
                     artworkUrl = artworkUrl.orEmpty(),
-                    host = host?.takeIf { it.isNotBlank() } ?: tab.displayHost(),
+                    host = resolvedHost,
                     isPlaying = isPlaying
                 )
 
@@ -354,6 +378,17 @@ class MainActivity : AppCompatActivity() {
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, !isIncognito)
             addJavascriptInterface(WebMediaBridge(tabId), "NexusMediaBridge")
 
+            // Inject MediaBridge BEFORE any page script runs (works for top frame + iframes)
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+                runCatching {
+                    WebViewCompat.addDocumentStartJavaScript(
+                        this,
+                        MediaBridgeJs.SCRIPT,
+                        setOf("*")
+                    )
+                }
+            }
+
             settings.apply {
                 javaScriptEnabled = true
                 domStorageEnabled = true
@@ -454,7 +489,15 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 override fun onReceivedTitle(view: WebView?, title: String?) {
-                    if (!title.isNullOrBlank()) updateTabMeta(tabId, title = title)
+                    if (!title.isNullOrBlank()) {
+                        updateTabMeta(tabId, title = title)
+                        if (tabId == MediaController.activeMediaTabId) {
+                            view?.evaluateJavascript(
+                                "window.__nexusMediaSync && window.__nexusMediaSync(true);",
+                                null
+                            )
+                        }
+                    }
                 }
 
                 override fun onReceivedIcon(view: WebView?, icon: Bitmap?) {
@@ -472,7 +515,6 @@ class MainActivity : AppCompatActivity() {
             if (id != tabId) {
                 wv.visibility = View.GONE
                 if (id == mediaTabId) {
-                    // Keep playing media tab running in background while browsing other tabs
                     wv.keepAliveInBackground = true
                 } else {
                     wv.keepAliveInBackground = false
