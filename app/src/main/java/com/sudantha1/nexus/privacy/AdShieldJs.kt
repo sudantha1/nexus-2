@@ -23,11 +23,16 @@ object AdShieldJs {
                 } catch (e) {}
             }
 
+            // Only block automatic script popups; allow genuine user-tapped buttons
             var origOpen = window.open;
             window.open = function(url, target, features) {
                 if (isPopupBlockActive()) {
-                    notifyPopupBlocked();
-                    return null;
+                    try {
+                        if (navigator.userActivation && !navigator.userActivation.isActive) {
+                            notifyPopupBlocked();
+                            return null;
+                        }
+                    } catch (e) {}
                 }
                 return origOpen ? origOpen.apply(window, arguments) : null;
             };
