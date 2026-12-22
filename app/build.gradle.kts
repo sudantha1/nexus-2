@@ -69,4 +69,5 @@ dependencies {
     implementation("androidx.recyclerview:recyclerview:1.3.2")
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
+    implementation("androidx.media:media:1.7.0")
 }
