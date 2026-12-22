@@ -1,64 +1,57 @@
 package com.sudantha1.nexus.ui
 
-import android.graphics.Bitmap
 import android.view.LayoutInflater
-import android.view.View
 import android.view.ViewGroup
+import androidx.core.view.isVisible
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
 import com.sudantha1.nexus.R
-import com.sudantha1.nexus.databinding.ItemSearchEngineBinding
-import com.sudantha1.nexus.model.SearchEngine
+import com.sudantha1.nexus.databinding.ItemSearchSuggestionBinding
+import com.sudantha1.nexus.model.SearchSuggestion
 
-data class SearchEngineItem(
-    val engine: SearchEngine,
-    val isSelected: Boolean,
-    val iconVersion: Int = 0
-)
+class SearchSuggestionAdapter(
+    private val onSelect: (SearchSuggestion) -> Unit,
+    private val onInsert: (SearchSuggestion) -> Unit
+) : ListAdapter<SearchSuggestion, SearchSuggestionAdapter.SuggestionViewHolder>(DiffCallback) {
 
-class SearchEngineAdapter(
-    private val iconProvider: (SearchEngine) -> Bitmap?,
-    private val onEngineSelected: (SearchEngine) -> Unit
-) : ListAdapter<SearchEngineItem, SearchEngineAdapter.EngineViewHolder>(DiffCallback) {
-
-    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): EngineViewHolder {
-        val binding = ItemSearchEngineBinding.inflate(
+    override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): SuggestionViewHolder {
+        val binding = ItemSearchSuggestionBinding.inflate(
             LayoutInflater.from(parent.context),
             parent,
             false
         )
-        return EngineViewHolder(binding)
+        return SuggestionViewHolder(binding)
     }
 
-    override fun onBindViewHolder(holder: EngineViewHolder, position: Int) {
+    override fun onBindViewHolder(holder: SuggestionViewHolder, position: Int) {
         holder.bind(getItem(position))
     }
 
-    inner class EngineViewHolder(
-        private val binding: ItemSearchEngineBinding
+    inner class SuggestionViewHolder(
+        private val binding: ItemSearchSuggestionBinding
     ) : RecyclerView.ViewHolder(binding.root) {
 
-        fun bind(item: SearchEngineItem) {
-            val logo = iconProvider(item.engine)
-            if (logo != null) {
-                binding.ivEngineLogo.setImageBitmap(logo)
-            } else {
-                binding.ivEngineLogo.setImageResource(R.drawable.ic_globe)
-            }
-            binding.tvEngineName.text = item.engine.displayName
-            binding.tvEngineDomain.text = item.engine.domain
-            binding.ivEngineSelected.visibility = if (item.isSelected) View.VISIBLE else View.INVISIBLE
-            binding.engineRowRoot.setOnClickListener { onEngineSelected(item.engine) }
+        fun bind(item: SearchSuggestion) {
+            binding.ivSuggestionIcon.setImageResource(
+                if (item.isHistory) R.drawable.ic_history else R.drawable.ic_search
+            )
+            binding.tvSuggestionTitle.text = item.query
+            val hasSubtitle = !item.subtitle.isNullOrBlank()
+            binding.tvSuggestionSubtitle.isVisible = hasSubtitle
+            if (hasSubtitle) binding.tvSuggestionSubtitle.text = item.subtitle
+
+            binding.suggestionRowRoot.setOnClickListener { onSelect(item) }
+            binding.btnInsertQuery.setOnClickListener { onInsert(item) }
         }
     }
 
-    private object DiffCallback : DiffUtil.ItemCallback<SearchEngineItem>() {
-        override fun areItemsTheSame(oldItem: SearchEngineItem, newItem: SearchEngineItem): Boolean {
-            return oldItem.engine == newItem.engine
+    private object DiffCallback : DiffUtil.ItemCallback<SearchSuggestion>() {
+        override fun areItemsTheSame(oldItem: SearchSuggestion, newItem: SearchSuggestion): Boolean {
+            return oldItem.id == newItem.id
         }
 
-        override fun areContentsTheSame(oldItem: SearchEngineItem, newItem: SearchEngineItem): Boolean {
+        override fun areContentsTheSame(oldItem: SearchSuggestion, newItem: SearchSuggestion): Boolean {
             return oldItem == newItem
         }
     }
