@@ -27,10 +27,15 @@ class SiteSettingsManager(context: Context) {
     var popupBlockEnabled: Boolean = true
         private set
 
+    @Volatile
+    var askBeforeRedirectEnabled: Boolean = true
+        private set
+
     companion object {
         private const val KEY_GLOBAL_ADBLOCK = "global_adblock"
         private const val KEY_HTTPS_ONLY = "https_only"
         private const val KEY_POPUP_BLOCK = "popup_block"
+        private const val KEY_ASK_REDIRECT = "ask_before_redirect"
         private const val KEY_SITE_RULES = "site_rules_json"
     }
 
@@ -38,6 +43,7 @@ class SiteSettingsManager(context: Context) {
         globalAdBlockEnabled = prefs.getBoolean(KEY_GLOBAL_ADBLOCK, true)
         httpsOnlyEnabled = prefs.getBoolean(KEY_HTTPS_ONLY, true)
         popupBlockEnabled = prefs.getBoolean(KEY_POPUP_BLOCK, true)
+        askBeforeRedirectEnabled = prefs.getBoolean(KEY_ASK_REDIRECT, true)
         loadRulesFromPrefs()
     }
 
@@ -96,6 +102,11 @@ class SiteSettingsManager(context: Context) {
     fun setPopupBlock(enabled: Boolean) {
         popupBlockEnabled = enabled
         prefs.edit().putBoolean(KEY_POPUP_BLOCK, enabled).apply()
+    }
+
+    fun setAskBeforeRedirect(enabled: Boolean) {
+        askBeforeRedirectEnabled = enabled
+        prefs.edit().putBoolean(KEY_ASK_REDIRECT, enabled).apply()
     }
 
     fun isAdBlockEnabledFor(host: String): Boolean {
