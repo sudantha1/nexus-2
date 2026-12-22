@@ -116,6 +116,10 @@ class MainActivity : AppCompatActivity() {
     private val httpsBypassHosts = ConcurrentHashMap.newKeySet<String>()
     private val allowedRedirectRoots = ConcurrentHashMap<String, Long>()
 
+    // Cross-tab Back/Forward navigation links (childTab -> parentTab, parentTab -> childTab)
+    private val tabBackParent = ConcurrentHashMap<String, String>()
+    private val tabForwardChild = ConcurrentHashMap<String, String>()
+
     private val tabs = mutableListOf<BrowserTab>()
     private val recentClosedTabs = ArrayDeque<BrowserTab>()
     private val tabGroups = mutableListOf<TabGroup>()
@@ -256,6 +260,66 @@ class MainActivity : AppCompatActivity() {
         persistState()
     }
 
+    // ==================== Cross-Tab Back & Forward Navigation ====================
+
+    private fun getBackParentTabId(tabId: String): String? {
+        val parentId = tabBackParent[tabId] ?: return null
+        return if (parentId != tabId && tabs.any { it.id == parentId }) parentId else null
+    }
+
+    private fun getForwardChildTabId(tabId: String): String? {
+        val childId = tabForwardChild[tabId] ?: return null
+        return if (childId != tabId && tabs.any { it.id == childId }) childId else null
+    }
+
+    private fun canNavigateBack(): Boolean {
+        if (activeWebView()?.canGoBack() == true) return true
+        return getBackParentTabId(activeTabId) != null
+    }
+
+    private fun canNavigateForward(): Boolean {
+        if (getForwardChildTabId(activeTabId) != null) return true
+        return activeWebView()?.canGoForward() == true
+    }
+
+    private fun navigateBack(): Boolean {
+        val wv = activeWebView()
+        if (wv?.canGoBack() == true) {
+            tabForwardChild.remove(activeTabId)
+            wv.goBack()
+            return true
+        }
+        val parentId = getBackParentTabId(activeTabId)
+        if (parentId != null) {
+            tabForwardChild[parentId] = activeTabId
+            activateTab(parentId)
+            return true
+        }
+        return false
+    }
+
+    private fun navigateForward(): Boolean {
+        val childId = getForwardChildTabId(activeTabId)
+        if (childId != null) {
+            tabBackParent[childId] = activeTabId
+            activateTab(childId)
+            return true
+        }
+        val wv = activeWebView()
+        if (wv?.canGoForward() == true) {
+            wv.goForward()
+            return true
+        }
+        return false
+    }
+
+    private fun cleanupTabNavigationLinks(tabId: String) {
+        tabBackParent.remove(tabId)
+        tabForwardChild.remove(tabId)
+        tabBackParent.entries.removeAll { it.value == tabId }
+        tabForwardChild.entries.removeAll { it.value == tabId }
+    }
+
     // ==================== Redirect & External App Handling ====================
 
     private fun extractRootDomain(host: String): String {
@@ -354,7 +418,6 @@ class MainActivity : AppCompatActivity() {
         val host = uri.host?.lowercase()?.removePrefix("www.") ?: return false
         if (!isTelegramWebHost(host)) return false
 
-        // 1. Launch via native tg:// URI (supports Telegram, Telegram X, Nekogram, exteraGram)
         val tgUri = buildTelegramDeepLink(rawUrl)
         if (tgUri != null) {
             val launched = runCatching {
@@ -367,7 +430,6 @@ class MainActivity : AppCompatActivity() {
             if (launched) return true
         }
 
-        // 2. Fallback on Android 11+: hand off to a non-browser app directly
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val launched = runCatching {
                 val intent = Intent(Intent.ACTION_VIEW, uri).apply {
@@ -465,10 +527,11 @@ class MainActivity : AppCompatActivity() {
             val finalUrl = prepareFinalNavigationUrl(targetUrl)
             if (tryOpenTelegramApp(finalUrl)) return@setOnClickListener
             if (openInNewTab) {
-                openNewTab(incognito = isIncognito, url = finalUrl)
+                openNewTab(incognito = isIncognito, url = finalUrl, parentTabId = tabId)
             } else {
                 val wv = liveWebViews[tabId] ?: activeWebView()
                 if (wv != null) {
+                    tabForwardChild.remove(tabId)
                     tabCurrentHosts[tabId] = targetHost
                     applySiteSettingsToWebView(wv, targetHost)
                     wv.loadUrl(finalUrl)
@@ -507,7 +570,7 @@ class MainActivity : AppCompatActivity() {
         } else {
             markHostAllowed(targetHost)
             if (tryOpenTelegramApp(cleanUrl)) return
-            openNewTab(incognito = isIncognito, url = cleanUrl)
+            openNewTab(incognito = isIncognito, url = cleanUrl, parentTabId = tabId)
         }
     }
 
@@ -928,6 +991,8 @@ class MainActivity : AppCompatActivity() {
             hibernatedStates.clear()
             tabCurrentHosts.clear()
             tabBlockedCounts.clear()
+            tabBackParent.clear()
+            tabForwardChild.clear()
             tabFavicons.clear()
             tabs.clear()
             recentClosedTabs.clear()
@@ -1308,7 +1373,6 @@ class MainActivity : AppCompatActivity() {
                     val targetHost = uri.host?.lowercase()?.removePrefix("www.").orEmpty()
                     val currentHost = tabCurrentHosts[tabId].orEmpty()
 
-                    // Ask user before redirecting to a different main domain (when enabled)
                     val isCrossDomain = currentHost.isNotEmpty() &&
                         targetHost.isNotEmpty() &&
                         extractRootDomain(targetHost) != extractRootDomain(currentHost)
@@ -1327,18 +1391,17 @@ class MainActivity : AppCompatActivity() {
                         return true
                     }
 
-                    // Hand off t.me / telegram.me / telegram.dog links directly to installed Telegram app
                     if (tryOpenTelegramApp(rawUrl)) {
                         return true
                     }
 
-                    // Apply per-site JS & Desktop rules before navigating
+                    tabForwardChild.remove(tabId)
+
                     if (targetHost.isNotEmpty() && view != null) {
                         tabCurrentHosts[tabId] = targetHost
                         applySiteSettingsToWebView(view, targetHost)
                     }
 
-                    // HTTPS-Only auto-upgrade
                     if (scheme == "http" &&
                         siteSettings.httpsOnlyEnabled &&
                         !AdBlocker.isLocalHost(uri.host) &&
@@ -1363,6 +1426,24 @@ class MainActivity : AppCompatActivity() {
                         return true
                     }
                     return false
+                }
+
+                override fun doUpdateVisitedHistory(
+                    view: WebView?,
+                    url: String?,
+                    isReload: Boolean
+                ) {
+                    super.doUpdateVisitedHistory(view, url, isReload)
+                    if (!url.isNullOrBlank()) {
+                        tabCurrentHosts[tabId] = extractMainDomain(url)
+                        updateTabMeta(tabId, url = url)
+                    }
+                    if (tabId == activeTabId) {
+                        if (!url.isNullOrBlank()) {
+                            binding.tvUrlDomain.text = extractMainDomain(url)
+                        }
+                        updateNavButtons()
+                    }
                 }
 
                 override fun onReceivedSslError(
@@ -1458,14 +1539,11 @@ class MainActivity : AppCompatActivity() {
                     isUserGesture: Boolean,
                     resultMsg: Message?
                 ): Boolean {
-                    // Block only automatic popups that were NOT triggered by a user tap
                     if (siteSettings.popupBlockEnabled && !isUserGesture) {
                         tabBlockedCounts.getOrPut(tabId) { AtomicInteger(0) }.incrementAndGet()
                         return false
                     }
 
-                    // Always resolve the real destination URL via WebViewTransport so tapping
-                    // an <img> inside an <a href> never opens the image src URL by mistake
                     if (capturePopupUrlAndHandle(resultMsg, tabId, isIncognito)) {
                         return true
                     }
@@ -1645,7 +1723,7 @@ class MainActivity : AppCompatActivity() {
                         refreshTabManagerUi()
                     }
                     binding.tabManagerScreen.isVisible -> setTabManagerVisible(false)
-                    activeWebView()?.canGoBack() == true -> activeWebView()?.goBack()
+                    canNavigateBack() -> navigateBack()
                     else -> {
                         isEnabled = false
                         onBackPressedDispatcher.onBackPressed()
@@ -1664,15 +1742,15 @@ class MainActivity : AppCompatActivity() {
             binding.findInPageBar.isVisible ||
             binding.searchOverlayScreen.isVisible ||
             binding.tabManagerScreen.isVisible ||
-            (activeWebView()?.canGoBack() == true)
+            canNavigateBack()
     }
 
     private fun setupBottomBarControls() {
         binding.btnBack.setOnClickListener {
-            if (activeWebView()?.canGoBack() == true) activeWebView()?.goBack()
+            navigateBack()
         }
         binding.btnForward.setOnClickListener {
-            if (activeWebView()?.canGoForward() == true) activeWebView()?.goForward()
+            navigateForward()
         }
         binding.btnReload.setOnClickListener {
             val wv = activeWebView() ?: return@setOnClickListener
@@ -1933,6 +2011,7 @@ class MainActivity : AppCompatActivity() {
         setSearchOverlayVisible(false)
         if (tryOpenTelegramApp(targetUrl)) return
 
+        tabForwardChild.remove(activeTabId)
         activeWebView()?.let { wv ->
             tabCurrentHosts[activeTabId] = targetHost
             applySiteSettingsToWebView(wv, targetHost)
@@ -2199,7 +2278,8 @@ class MainActivity : AppCompatActivity() {
     private fun openNewTab(
         incognito: Boolean,
         groupId: String? = null,
-        url: String = defaultSearchEngine.homeUrl
+        url: String = defaultSearchEngine.homeUrl,
+        parentTabId: String? = null
     ) {
         val group = tabGroups.firstOrNull { it.id == groupId }
         val newTab = BrowserTab(
@@ -2211,6 +2291,10 @@ class MainActivity : AppCompatActivity() {
             groupName = group?.name
         )
         tabs.add(newTab)
+        if (!parentTabId.isNullOrBlank() && parentTabId != newTab.id) {
+            tabBackParent[newTab.id] = parentTabId
+            tabForwardChild[parentTabId] = newTab.id
+        }
         activateTab(newTab.id)
         setTabManagerVisible(false)
     }
@@ -2219,6 +2303,7 @@ class MainActivity : AppCompatActivity() {
         if (tabId == MediaController.activeMediaTabId) {
             MediaPlaybackService.stop(this)
         }
+        cleanupTabNavigationLinks(tabId)
         hibernatedStates.remove(tabId)
         tabCurrentHosts.remove(tabId)
         tabBlockedCounts.remove(tabId)
@@ -2229,6 +2314,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun closeTab(tabId: String, silent: Boolean = false) {
         val removed = tabs.firstOrNull { it.id == tabId } ?: return
+        val parentBeforeClose = getBackParentTabId(tabId)
+
         if (!removed.isIncognito) {
             recentClosedTabs.addFirst(removed.copy(isActive = false, isSelected = false))
             while (recentClosedTabs.size > MAX_RECENT_TABS) recentClosedTabs.removeLast()
@@ -2249,7 +2336,9 @@ class MainActivity : AppCompatActivity() {
             tabs.add(fresh)
             activateTab(fresh.id)
         } else if (wasActive) {
-            val fallback = tabs.lastOrNull { it.isIncognito == wasIncognito } ?: tabs.last()
+            val fallback = tabs.firstOrNull { it.id == parentBeforeClose }
+                ?: tabs.lastOrNull { it.isIncognito == wasIncognito }
+                ?: tabs.last()
             activateTab(fallback.id)
         }
 
@@ -2532,9 +2621,8 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateNavButtons() {
-        val wv = activeWebView()
-        binding.btnBack.alpha = if (wv?.canGoBack() == true) 1.0f else 0.35f
-        binding.btnForward.alpha = if (wv?.canGoForward() == true) 1.0f else 0.35f
+        binding.btnBack.alpha = if (canNavigateBack()) 1.0f else 0.35f
+        binding.btnForward.alpha = if (canNavigateForward()) 1.0f else 0.35f
         updateBackCallbackState()
     }
 
