@@ -180,7 +180,7 @@
         </LinearLayout>
     </LinearLayout>
 
-    <!-- Glass Bottom Menu Sheet (Privacy, Per-Site Controls & Tools) -->
+    <!-- Glass Bottom Menu Sheet (Privacy, Per-Site Controls & Settings) -->
     <FrameLayout
         android:id="@+id/browserMenuScrim"
         android:layout_width="match_parent"
@@ -375,7 +375,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="Ad &amp; Popup Shield (This site)"
+                        android:text="Custom AdBlocker (This site)"
                         android:textColor="@color/text_primary"
                         android:textSize="14sp" />
 
@@ -443,7 +443,7 @@
                     android:layout_marginVertical="8dp"
                     android:background="@color/glass_border" />
 
-                <!-- Global Privacy Toggles -->
+                <!-- Global Settings Toggles -->
                 <LinearLayout
                     android:layout_width="match_parent"
                     android:layout_height="42dp"
@@ -454,7 +454,47 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="HTTPS-Only Mode (Global)"
+                        android:text="Ask before redirecting"
+                        android:textColor="@color/text_primary"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/switchGlobalAskRedirect"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="42dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="Block site popups"
+                        android:textColor="@color/text_primary"
+                        android:textSize="13sp" />
+
+                    <com.google.android.material.materialswitch.MaterialSwitch
+                        android:id="@+id/switchGlobalPopupBlock"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="42dp"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_weight="1"
+                        android:text="HTTPS-Only Mode"
                         android:textColor="@color/text_secondary"
                         android:textSize="13sp" />
 
@@ -474,7 +514,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="Global Ad Blocker"
+                        android:text="Global AdBlocker"
                         android:textColor="@color/text_secondary"
                         android:textSize="13sp" />
 
@@ -484,7 +524,7 @@
                         android:layout_height="wrap_content" />
                 </LinearLayout>
 
-                <!-- Custom Blocklists & Rules Entry -->
+                <!-- Custom Blocklists & Shield Settings Entry -->
                 <LinearLayout
                     android:id="@+id/btnMenuBlocklists"
                     android:layout_width="match_parent"
@@ -507,7 +547,7 @@
                         android:layout_width="0dp"
                         android:layout_height="wrap_content"
                         android:layout_weight="1"
-                        android:text="Custom Blocklists &amp; Popups"
+                        android:text="Blocklists &amp; Redirect Settings"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp"
                         android:textStyle="bold" />
@@ -550,7 +590,7 @@
         </ScrollView>
     </FrameLayout>
 
-    <!-- Full-Screen Custom Blocklist & Popup Shield Manager -->
+    <!-- Full-Screen Blocklist & Redirect Settings Manager -->
     <FrameLayout
         android:id="@+id/blocklistScreen"
         android:layout_width="match_parent"
@@ -593,7 +633,7 @@
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="Ad &amp; Popup Shield"
+                        android:text="Blocklists &amp; Redirects"
                         android:textColor="@color/text_primary"
                         android:textSize="16sp"
                         android:textStyle="bold" />
@@ -602,7 +642,7 @@
                         android:id="@+id/tvBlocklistStats"
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
-                        android:text="0 rules active"
+                        android:text="0 custom rules active"
                         android:textColor="@color/text_secondary"
                         android:textSize="11sp" />
                 </LinearLayout>
@@ -634,7 +674,46 @@
                     android:orientation="vertical"
                     android:padding="14dp">
 
-                    <!-- Popup & Redirect Killer Switch -->
+                    <!-- Redirect & Popup Controls -->
+                    <LinearLayout
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginBottom="10dp"
+                        android:background="@drawable/bg_tab_item"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal"
+                        android:paddingHorizontal="14dp"
+                        android:paddingVertical="10dp">
+
+                        <LinearLayout
+                            android:layout_width="0dp"
+                            android:layout_height="wrap_content"
+                            android:layout_weight="1"
+                            android:orientation="vertical">
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:text="Ask before redirecting"
+                                android:textColor="@color/text_primary"
+                                android:textSize="14sp"
+                                android:textStyle="bold" />
+
+                            <TextView
+                                android:layout_width="wrap_content"
+                                android:layout_height="wrap_content"
+                                android:layout_marginTop="2dp"
+                                android:text="Show site logo &amp; domain popup before leaving current site"
+                                android:textColor="@color/text_secondary"
+                                android:textSize="11sp" />
+                        </LinearLayout>
+
+                        <com.google.android.material.materialswitch.MaterialSwitch
+                            android:id="@+id/switchSettingsAskRedirect"
+                            android:layout_width="wrap_content"
+                            android:layout_height="wrap_content" />
+                    </LinearLayout>
+
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
@@ -654,7 +733,7 @@
                             <TextView
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
-                                android:text="Strict Popup &amp; Redirect Blocker"
+                                android:text="Block site popups"
                                 android:textColor="@color/text_primary"
                                 android:textSize="14sp"
                                 android:textStyle="bold" />
@@ -663,23 +742,23 @@
                                 android:layout_width="wrap_content"
                                 android:layout_height="wrap_content"
                                 android:layout_marginTop="2dp"
-                                android:text="Blocks pop-unders, betting redirects &amp; overlay modals"
+                                android:text="Block automatic popup windows opened by websites"
                                 android:textColor="@color/text_secondary"
                                 android:textSize="11sp" />
                         </LinearLayout>
 
                         <com.google.android.material.materialswitch.MaterialSwitch
-                            android:id="@+id/switchPopupBlocker"
+                            android:id="@+id/switchSettingsPopupBlock"
                             android:layout_width="wrap_content"
                             android:layout_height="wrap_content" />
                     </LinearLayout>
 
-                    <!-- Section 1: Subscription Blocklist URLs -->
+                    <!-- Section 1: Custom Blocklist URLs -->
                     <TextView
                         android:layout_width="wrap_content"
                         android:layout_height="wrap_content"
                         android:layout_marginBottom="8dp"
-                        android:text="Blocklist URLs (Hosts / AdGuard / OISD)"
+                        android:text="Custom Blocklist URLs (Hosts / AdGuard / Plain)"
                         android:textColor="@color/text_primary"
                         android:textSize="13sp"
                         android:textStyle="bold" />
@@ -687,7 +766,7 @@
                     <LinearLayout
                         android:layout_width="match_parent"
                         android:layout_height="44dp"
-                        android:layout_marginBottom="8dp"
+                        android:layout_marginBottom="10dp"
                         android:orientation="horizontal">
 
                         <EditText
@@ -721,76 +800,6 @@
                             android:textStyle="bold" />
                     </LinearLayout>
 
-                    <!-- 1-Tap Recommended Free Lists -->
-                    <HorizontalScrollView
-                        android:layout_width="match_parent"
-                        android:layout_height="wrap_content"
-                        android:layout_marginBottom="10dp"
-                        android:overScrollMode="never"
-                        android:scrollbars="none">
-
-                        <LinearLayout
-                            android:layout_width="wrap_content"
-                            android:layout_height="wrap_content"
-                            android:orientation="horizontal">
-
-                            <TextView
-                                android:id="@+id/chipPresetHagezi"
-                                android:layout_width="wrap_content"
-                                android:layout_height="32dp"
-                                android:layout_marginEnd="8dp"
-                                android:background="@drawable/bg_glass_pill"
-                                android:clickable="true"
-                                android:focusable="true"
-                                android:gravity="center"
-                                android:paddingHorizontal="12dp"
-                                android:text="+ HaGeZi Light"
-                                android:textColor="@color/text_primary"
-                                android:textSize="11sp" />
-
-                            <TextView
-                                android:id="@+id/chipPresetAdguard"
-                                android:layout_width="wrap_content"
-                                android:layout_height="32dp"
-                                android:layout_marginEnd="8dp"
-                                android:background="@drawable/bg_glass_pill"
-                                android:clickable="true"
-                                android:focusable="true"
-                                android:gravity="center"
-                                android:paddingHorizontal="12dp"
-                                android:text="+ AdGuard DNS"
-                                android:textColor="@color/text_primary"
-                                android:textSize="11sp" />
-
-                            <TextView
-                                android:id="@+id/chipPresetPeter"
-                                android:layout_width="wrap_content"
-                                android:layout_height="32dp"
-                                android:layout_marginEnd="8dp"
-                                android:background="@drawable/bg_glass_pill"
-                                android:clickable="true"
-                                android:focusable="true"
-                                android:gravity="center"
-                                android:paddingHorizontal="12dp"
-                                android:text="+ Peter Lowe"
-                                android:textColor="@color/text_primary"
-                                android:textSize="11sp" />
-
-                            <TextView
-                                android:id="@+id/chipPresetSteven"
-                                android:layout_width="wrap_content"
-                                android:layout_height="32dp"
-                                android:background="@drawable/bg_glass_pill"
-                                android:clickable="true"
-                                android:focusable="true"
-                                android:gravity="center"
-                                android:paddingHorizontal="12dp"
-                                android:text="+ StevenBlack"
-                                android:textColor="@color/text_primary"
-                                android:textSize="11sp" />
-                        </LinearLayout>
-                    </HorizontalScrollView>
-
                     <androidx.recyclerview.widget.RecyclerView
                         android:id="@+id/rvBlocklistUrls"
                         android:layout_width="match_parent"
@@ -805,7 +814,7 @@
                         android:layout_marginBottom="16dp"
                         android:gravity="center"
                         android:paddingVertical="10dp"
-                        android:text="No external blocklists added yet. Tap a preset above or paste a URL."
+                        android:text="No blocklist URLs added. Paste any custom list URL above."
                         android:textColor="@color/text_secondary"
                         android:textSize="12sp"
                         android:visibility="gone" />
@@ -834,7 +843,7 @@
                             android:layout_marginEnd="8dp"
                             android:layout_weight="1"
                             android:background="@drawable/bg_glass_pill"
-                            android:hint="e.g. 1xlite-3074.pro or *betting"
+                            android:hint="e.g. ads.example.com or *keyword"
                             android:imeOptions="actionDone"
                             android:importantForAutofill="no"
                             android:inputType="text"
