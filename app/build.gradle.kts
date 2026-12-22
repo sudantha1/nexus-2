@@ -70,4 +70,5 @@ dependencies {
     implementation("androidx.webkit:webkit:1.12.1")
     implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("androidx.media:media:1.7.0")
+    implementation("androidx.viewpager2:viewpager2:1.1.0")
 }
