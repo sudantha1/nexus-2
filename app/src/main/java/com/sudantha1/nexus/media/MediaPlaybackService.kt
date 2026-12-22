@@ -10,9 +10,6 @@ import android.content.Intent
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -34,10 +31,6 @@ import java.util.concurrent.Executors
 class MediaPlaybackService : Service() {
 
     private lateinit var mediaSession: MediaSessionCompat
-    private lateinit var audioManager: AudioManager
-    private var audioFocusRequest: AudioFocusRequest? = null
-    private var hasAudioFocus: Boolean = false
-    private var pausedByTransientFocusLoss: Boolean = false
 
     private val artworkExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -86,34 +79,8 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private val focusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
-        val state = MediaController.currentState ?: return@OnAudioFocusChangeListener
-        when (focusChange) {
-            AudioManager.AUDIOFOCUS_LOSS -> {
-                pausedByTransientFocusLoss = false
-                hasAudioFocus = false
-                if (state.isPlaying) {
-                    MediaController.dispatchCommand(state.tabId, "pause")
-                }
-            }
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
-                if (state.isPlaying) {
-                    pausedByTransientFocusLoss = true
-                    MediaController.dispatchCommand(state.tabId, "pause")
-                }
-            }
-            AudioManager.AUDIOFOCUS_GAIN -> {
-                if (pausedByTransientFocusLoss) {
-                    pausedByTransientFocusLoss = false
-                    MediaController.dispatchCommand(state.tabId, "play")
-                }
-            }
-        }
-    }
-
     override fun onCreate() {
         super.onCreate()
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
         createNotificationChannel()
         initMediaSession()
     }
@@ -139,7 +106,6 @@ class MediaPlaybackService : Service() {
             setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() {
                     val state = MediaController.currentState ?: return
-                    requestAudioFocus()
                     MediaController.dispatchCommand(state.tabId, "play")
                 }
 
@@ -181,7 +147,6 @@ class MediaPlaybackService : Service() {
             ACTION_PLAY_PAUSE -> {
                 val state = MediaController.currentState
                 if (state != null) {
-                    if (!state.isPlaying) requestAudioFocus()
                     MediaController.dispatchCommand(state.tabId, "toggle")
                     postForegroundNotification(state.copy(isPlaying = !state.isPlaying))
                 } else {
@@ -215,10 +180,6 @@ class MediaPlaybackService : Service() {
                     isPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, true)
                 )
                 MediaController.currentState = state
-                if (state.isPlaying) {
-                    pausedByTransientFocusLoss = false
-                    requestAudioFocus()
-                }
                 postForegroundNotification(state)
                 loadArtworkIfNeeded(state)
                 return START_NOT_STICKY
@@ -394,48 +355,12 @@ class MediaPlaybackService : Service() {
         }.getOrNull()
     }
 
-    private fun requestAudioFocus() {
-        if (hasAudioFocus) return
-        val granted = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            val attrs = AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
-                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                .build()
-            val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-                .setAudioAttributes(attrs)
-                .setOnAudioFocusChangeListener(focusChangeListener)
-                .build()
-            audioFocusRequest = req
-            audioManager.requestAudioFocus(req) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        } else {
-            @Suppress("DEPRECATION")
-            audioManager.requestAudioFocus(
-                focusChangeListener,
-                AudioManager.STREAM_MUSIC,
-                AudioManager.AUDIOFOCUS_GAIN
-            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
-        }
-        hasAudioFocus = granted
-    }
-
-    private fun abandonAudioFocus() {
-        if (!hasAudioFocus) return
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            audioFocusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
-        } else {
-            @Suppress("DEPRECATION")
-            audioManager.abandonAudioFocus(focusChangeListener)
-        }
-        hasAudioFocus = false
-    }
-
     private fun stopPlaybackAndService() {
         val tabId = MediaController.activeMediaTabId
         if (tabId != null) {
             MediaController.dispatchCommand(tabId, "stop")
             MediaController.notifyStopped(tabId)
         }
-        abandonAudioFocus()
         mediaSession.isActive = false
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
@@ -447,7 +372,6 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onDestroy() {
-        abandonAudioFocus()
         artworkExecutor.shutdownNow()
         if (::mediaSession.isInitialized) {
             mediaSession.isActive = false
