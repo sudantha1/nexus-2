@@ -31,11 +31,17 @@ import java.util.concurrent.Executors
 class MediaPlaybackService : Service() {
 
     private lateinit var mediaSession: MediaSessionCompat
+    private lateinit var notificationManager: NotificationManager
 
     private val artworkExecutor = Executors.newSingleThreadExecutor()
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    private var isForegroundStarted: Boolean = false
     private var loadedArtworkUrl: String = ""
     private var loadedArtworkBitmap: Bitmap? = null
+
+    @Volatile
+    private var latestRequestedArtworkUrl: String = ""
 
     companion object {
         private const val CHANNEL_ID = "nexus_media_playback"
@@ -55,8 +61,16 @@ class MediaPlaybackService : Service() {
         const val EXTRA_HOST = "extra_host"
         const val EXTRA_IS_PLAYING = "extra_is_playing"
 
+        @Volatile
+        private var activeInstance: MediaPlaybackService? = null
+
         fun startOrUpdate(context: Context, state: MediaState) {
             MediaController.currentState = state
+            val running = activeInstance
+            if (running != null) {
+                running.updateStateLive(state)
+                return
+            }
             val intent = Intent(context, MediaPlaybackService::class.java).apply {
                 action = ACTION_UPDATE
                 putExtra(EXTRA_TAB_ID, state.tabId)
@@ -72,6 +86,11 @@ class MediaPlaybackService : Service() {
         }
 
         fun stop(context: Context) {
+            val running = activeInstance
+            if (running != null) {
+                running.stopFromCaller()
+                return
+            }
             val intent = Intent(context, MediaPlaybackService::class.java).apply {
                 action = ACTION_STOP
             }
@@ -81,6 +100,8 @@ class MediaPlaybackService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
+        notificationManager = getSystemService(NotificationManager::class.java)
         createNotificationChannel()
         initMediaSession()
     }
@@ -96,8 +117,7 @@ class MediaPlaybackService : Service() {
                 setShowBadge(false)
                 lockscreenVisibility = Notification.VISIBILITY_PUBLIC
             }
-            val nm = getSystemService(NotificationManager::class.java)
-            nm.createNotificationChannel(channel)
+            notificationManager.createNotificationChannel(channel)
         }
     }
 
@@ -138,6 +158,22 @@ class MediaPlaybackService : Service() {
         }
     }
 
+    fun updateStateLive(state: MediaState) {
+        mainHandler.post {
+            if (activeInstance !== this) return@post
+            MediaController.currentState = state
+            postOrUpdateNotification(state)
+            loadArtworkIfNeeded(state)
+        }
+    }
+
+    fun stopFromCaller() {
+        mainHandler.post {
+            if (activeInstance !== this) return@post
+            stopPlaybackAndService()
+        }
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
@@ -148,7 +184,9 @@ class MediaPlaybackService : Service() {
                 val state = MediaController.currentState
                 if (state != null) {
                     MediaController.dispatchCommand(state.tabId, "toggle")
-                    postForegroundNotification(state.copy(isPlaying = !state.isPlaying))
+                    val optimistic = state.copy(isPlaying = !state.isPlaying)
+                    MediaController.currentState = optimistic
+                    postOrUpdateNotification(optimistic)
                 } else {
                     stopPlaybackAndService()
                 }
@@ -158,7 +196,6 @@ class MediaPlaybackService : Service() {
                 val state = MediaController.currentState
                 if (state != null) {
                     MediaController.dispatchCommand(state.tabId, "next")
-                    postForegroundNotification(state)
                 }
                 return START_NOT_STICKY
             }
@@ -166,7 +203,6 @@ class MediaPlaybackService : Service() {
                 val state = MediaController.currentState
                 if (state != null) {
                     MediaController.dispatchCommand(state.tabId, "prev")
-                    postForegroundNotification(state)
                 }
                 return START_NOT_STICKY
             }
@@ -180,14 +216,14 @@ class MediaPlaybackService : Service() {
                     isPlaying = intent.getBooleanExtra(EXTRA_IS_PLAYING, true)
                 )
                 MediaController.currentState = state
-                postForegroundNotification(state)
+                postOrUpdateNotification(state)
                 loadArtworkIfNeeded(state)
                 return START_NOT_STICKY
             }
             else -> {
                 val fallback = MediaController.currentState
                 if (fallback != null) {
-                    postForegroundNotification(fallback)
+                    postOrUpdateNotification(fallback)
                 } else {
                     stopPlaybackAndService()
                 }
@@ -196,32 +232,37 @@ class MediaPlaybackService : Service() {
         }
     }
 
-    private fun postForegroundNotification(state: MediaState) {
+    private fun postOrUpdateNotification(state: MediaState) {
         updateMediaSession(state)
         val notification = buildNotification(state)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-            startForeground(
-                NOTIFICATION_ID,
-                notification,
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
-            )
+        if (!isForegroundStarted) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK
+                )
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+            isForegroundStarted = true
         } else {
-            startForeground(NOTIFICATION_ID, notification)
+            notificationManager.notify(NOTIFICATION_ID, notification)
         }
     }
 
     private fun updateMediaSession(state: MediaState) {
-        val artwork = if (state.artworkUrl == loadedArtworkUrl) loadedArtworkBitmap else null
+        val artwork = if (state.artworkUrl.isNotBlank() && state.artworkUrl == loadedArtworkUrl) {
+            loadedArtworkBitmap
+        } else {
+            null
+        }
         val metadata = MediaMetadataCompat.Builder()
             .putString(MediaMetadataCompat.METADATA_KEY_TITLE, state.title)
             .putString(MediaMetadataCompat.METADATA_KEY_ARTIST, state.artist.ifBlank { state.host })
             .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, state.host)
-            .apply {
-                if (artwork != null) {
-                    putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artwork)
-                    putBitmap(MediaMetadataCompat.METADATA_KEY_ART, artwork)
-                }
-            }
+            .putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, artwork)
+            .putBitmap(MediaMetadataCompat.METADATA_KEY_ART, artwork)
             .build()
         mediaSession.setMetadata(metadata)
 
@@ -269,7 +310,11 @@ class MediaPlaybackService : Service() {
 
         val playPauseIcon = if (state.isPlaying) R.drawable.ic_media_pause else R.drawable.ic_media_play
         val playPauseLabel = if (state.isPlaying) "Pause" else "Play"
-        val artwork = if (state.artworkUrl == loadedArtworkUrl) loadedArtworkBitmap else null
+        val artwork = if (state.artworkUrl.isNotBlank() && state.artworkUrl == loadedArtworkUrl) {
+            loadedArtworkBitmap
+        } else {
+            null
+        }
 
         val builder = NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.drawable.ic_notif_nexus)
@@ -313,16 +358,24 @@ class MediaPlaybackService : Service() {
 
     private fun loadArtworkIfNeeded(state: MediaState) {
         val url = state.artworkUrl.trim()
-        if (url.isEmpty() || url == loadedArtworkUrl) return
+        if (url.isEmpty()) {
+            latestRequestedArtworkUrl = ""
+            loadedArtworkUrl = ""
+            loadedArtworkBitmap = null
+            return
+        }
+        if (url == loadedArtworkUrl) return
 
+        latestRequestedArtworkUrl = url
         artworkExecutor.execute {
             val bitmap = downloadArtworkBitmap(url) ?: return@execute
             mainHandler.post {
+                if (activeInstance !== this || latestRequestedArtworkUrl != url) return@post
                 val latest = MediaController.currentState ?: return@post
                 if (latest.artworkUrl == url) {
                     loadedArtworkUrl = url
                     loadedArtworkBitmap = bitmap
-                    postForegroundNotification(latest)
+                    postOrUpdateNotification(latest)
                 }
             }
         }
@@ -361,7 +414,13 @@ class MediaPlaybackService : Service() {
             MediaController.dispatchCommand(tabId, "stop")
             MediaController.notifyStopped(tabId)
         }
-        mediaSession.isActive = false
+        isForegroundStarted = false
+        latestRequestedArtworkUrl = ""
+        loadedArtworkUrl = ""
+        loadedArtworkBitmap = null
+        if (::mediaSession.isInitialized) {
+            mediaSession.isActive = false
+        }
         ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
         stopSelf()
     }
@@ -372,6 +431,8 @@ class MediaPlaybackService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) activeInstance = null
+        isForegroundStarted = false
         artworkExecutor.shutdownNow()
         if (::mediaSession.isInitialized) {
             mediaSession.isActive = false
