@@ -1,7 +1,8 @@
-# Keep model classes
+# Keep model & media state classes
 -keep class com.sudantha1.nexus.model.** { *; }
+-keep class com.sudantha1.nexus.media.MediaState { *; }
 
-# Keep future WebView JavaScriptInterface methods
+# Keep WebView JavaScriptInterface bridge
 -keepattributes *Annotation*
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
