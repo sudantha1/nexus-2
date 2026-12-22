@@ -297,6 +297,91 @@ class MainActivity : AppCompatActivity() {
         return cleaned
     }
 
+    private fun isTelegramWebHost(host: String): Boolean {
+        val h = host.lowercase().removePrefix("www.")
+        return h == "t.me" || h == "telegram.me" || h == "telegram.dog"
+    }
+
+    private fun buildTelegramDeepLink(rawUrl: String): Uri? {
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase()?.removePrefix("www.") ?: return null
+        if (!isTelegramWebHost(host)) return null
+
+        val segments = uri.pathSegments.filter { it.isNotBlank() }
+        if (segments.isEmpty()) return null
+
+        val first = segments[0]
+        return when {
+            first.startsWith("+") && first.length > 1 -> {
+                Uri.parse("tg://join?invite=${Uri.encode(first.substring(1))}")
+            }
+            first.equals("joinchat", ignoreCase = true) && segments.size >= 2 -> {
+                Uri.parse("tg://join?invite=${Uri.encode(segments[1])}")
+            }
+            first.equals("addstickers", ignoreCase = true) && segments.size >= 2 -> {
+                Uri.parse("tg://addstickers?set=${Uri.encode(segments[1])}")
+            }
+            first.equals("addemoji", ignoreCase = true) && segments.size >= 2 -> {
+                Uri.parse("tg://addemoji?set=${Uri.encode(segments[1])}")
+            }
+            first.equals("s", ignoreCase = true) && segments.size >= 2 -> {
+                val domain = segments[1].removePrefix("@")
+                val post = segments.getOrNull(2)?.toIntOrNull()
+                if (post != null) {
+                    Uri.parse("tg://resolve?domain=${Uri.encode(domain)}&post=$post")
+                } else {
+                    Uri.parse("tg://resolve?domain=${Uri.encode(domain)}")
+                }
+            }
+            first.equals("c", ignoreCase = true) ||
+                first.equals("iv", ignoreCase = true) ||
+                first.equals("share", ignoreCase = true) -> null
+            else -> {
+                val domain = first.removePrefix("@")
+                val post = segments.getOrNull(1)?.toIntOrNull()
+                val startParam = uri.getQueryParameter("start")
+                val builder = Uri.parse("tg://resolve").buildUpon()
+                    .appendQueryParameter("domain", domain)
+                if (post != null) builder.appendQueryParameter("post", post.toString())
+                if (!startParam.isNullOrBlank()) builder.appendQueryParameter("start", startParam)
+                builder.build()
+            }
+        }
+    }
+
+    private fun tryOpenTelegramApp(rawUrl: String): Boolean {
+        val uri = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return false
+        val host = uri.host?.lowercase()?.removePrefix("www.") ?: return false
+        if (!isTelegramWebHost(host)) return false
+
+        // 1. Launch via native tg:// URI (supports Telegram, Telegram X, Nekogram, exteraGram)
+        val tgUri = buildTelegramDeepLink(rawUrl)
+        if (tgUri != null) {
+            val launched = runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, tgUri).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (launched) return true
+        }
+
+        // 2. Fallback on Android 11+: hand off to a non-browser app directly
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val launched = runCatching {
+                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                    addCategory(Intent.CATEGORY_BROWSABLE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER)
+                }
+                startActivity(intent)
+                true
+            }.getOrDefault(false)
+            if (launched) return true
+        }
+        return false
+    }
+
     private fun openExternalUri(rawUrl: String): Boolean {
         val trimmed = rawUrl.trim()
         if (trimmed.isEmpty()) return false
@@ -305,6 +390,7 @@ class MainActivity : AppCompatActivity() {
             val parsedIntent = runCatching {
                 Intent.parseUri(trimmed, Intent.URI_INTENT_SCHEME).apply {
                     addCategory(Intent.CATEGORY_BROWSABLE)
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                     component = null
                     selector = null
                 }
@@ -328,6 +414,7 @@ class MainActivity : AppCompatActivity() {
         return runCatching {
             val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
                 addCategory(Intent.CATEGORY_BROWSABLE)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             }
             startActivity(intent)
             true
@@ -376,6 +463,7 @@ class MainActivity : AppCompatActivity() {
             dialog.dismiss()
             markHostAllowed(targetHost)
             val finalUrl = prepareFinalNavigationUrl(targetUrl)
+            if (tryOpenTelegramApp(finalUrl)) return@setOnClickListener
             if (openInNewTab) {
                 openNewTab(incognito = isIncognito, url = finalUrl)
             } else {
@@ -418,6 +506,7 @@ class MainActivity : AppCompatActivity() {
             )
         } else {
             markHostAllowed(targetHost)
+            if (tryOpenTelegramApp(cleanUrl)) return
             openNewTab(incognito = isIncognito, url = cleanUrl)
         }
     }
@@ -1238,6 +1327,11 @@ class MainActivity : AppCompatActivity() {
                         return true
                     }
 
+                    // Hand off t.me / telegram.me / telegram.dog links directly to installed Telegram app
+                    if (tryOpenTelegramApp(rawUrl)) {
+                        return true
+                    }
+
                     // Apply per-site JS & Desktop rules before navigating
                     if (targetHost.isNotEmpty() && view != null) {
                         tabCurrentHosts[tabId] = targetHost
@@ -1370,25 +1464,20 @@ class MainActivity : AppCompatActivity() {
                         return false
                     }
 
-                    val hit = view?.hitTestResult
-                    val hitUrl = hit?.extra?.trim().orEmpty()
-                    val isAnchorHit = hit?.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
-                        hit?.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
-
-                    if (isAnchorHit && hitUrl.isNotEmpty()) {
-                        if (hitUrl.startsWith("http://") || hitUrl.startsWith("https://")) {
-                            handleWindowOpenUrl(hitUrl, tabId, isIncognito)
-                            return false
-                        } else if (!hitUrl.startsWith("javascript:", ignoreCase = true) &&
-                            !hitUrl.startsWith("#")
-                        ) {
-                            openExternalUri(hitUrl)
-                            return false
-                        }
+                    // Always resolve the real destination URL via WebViewTransport so tapping
+                    // an <img> inside an <a href> never opens the image src URL by mistake
+                    if (capturePopupUrlAndHandle(resultMsg, tabId, isIncognito)) {
+                        return true
                     }
 
-                    // Handles <button>, <div>, and JS window.open() clicks properly
-                    return capturePopupUrlAndHandle(resultMsg, tabId, isIncognito)
+                    val hit = view?.hitTestResult
+                    val hitUrl = hit?.extra?.trim().orEmpty()
+                    if (hit?.type == WebView.HitTestResult.SRC_ANCHOR_TYPE &&
+                        (hitUrl.startsWith("http://") || hitUrl.startsWith("https://"))
+                    ) {
+                        handleWindowOpenUrl(hitUrl, tabId, isIncognito)
+                    }
+                    return false
                 }
 
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -1842,6 +1931,8 @@ class MainActivity : AppCompatActivity() {
         markHostAllowed(targetHost)
 
         setSearchOverlayVisible(false)
+        if (tryOpenTelegramApp(targetUrl)) return
+
         activeWebView()?.let { wv ->
             tabCurrentHosts[activeTabId] = targetHost
             applySiteSettingsToWebView(wv, targetHost)
