@@ -3,14 +3,12 @@ package com.sudantha1.nexus
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
@@ -22,6 +20,7 @@ import android.speech.RecognizerIntent
 import android.view.KeyEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.animation.DecelerateInterpolator
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
@@ -37,6 +36,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.LinearLayout
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.SystemBarStyle
@@ -56,6 +56,7 @@ import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.viewpager2.widget.ViewPager2
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.sudantha1.nexus.data.BrowserStorage
@@ -79,6 +80,10 @@ import com.sudantha1.nexus.privacy.AdShieldJs
 import com.sudantha1.nexus.privacy.SiteSettingsManager
 import com.sudantha1.nexus.ui.BlocklistAdapter
 import com.sudantha1.nexus.ui.BlocklistRowItem
+import com.sudantha1.nexus.ui.MenuIcons
+import com.sudantha1.nexus.ui.MenuOptionId
+import com.sudantha1.nexus.ui.MenuOptionItem
+import com.sudantha1.nexus.ui.MenuPagerAdapter
 import com.sudantha1.nexus.ui.SearchEngineAdapter
 import com.sudantha1.nexus.ui.SearchEngineItem
 import com.sudantha1.nexus.ui.SearchSuggestionAdapter
@@ -105,6 +110,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var engineAdapter: SearchEngineAdapter
     private lateinit var subscriptionAdapter: BlocklistAdapter
     private lateinit var customRuleAdapter: BlocklistAdapter
+    private lateinit var menuPagerAdapter: MenuPagerAdapter
     private lateinit var backCallback: OnBackPressedCallback
     private lateinit var mobileUserAgent: String
 
@@ -116,7 +122,6 @@ class MainActivity : AppCompatActivity() {
     private val httpsBypassHosts = ConcurrentHashMap.newKeySet<String>()
     private val allowedRedirectRoots = ConcurrentHashMap<String, Long>()
 
-    // Cross-tab Back/Forward navigation links (childTab -> parentTab, parentTab -> childTab)
     private val tabBackParent = ConcurrentHashMap<String, String>()
     private val tabForwardChild = ConcurrentHashMap<String, String>()
 
@@ -126,6 +131,7 @@ class MainActivity : AppCompatActivity() {
     private val tabFavicons = mutableMapOf<String, Bitmap>()
     private val selectedTabIds = mutableSetOf<String>()
     private val searchHistory = mutableListOf<String>()
+    private val menuDotViews = mutableListOf<View>()
 
     private var activeTabId: String = ""
     private var defaultSearchEngine: SearchEngine = SearchEngine.GOOGLE
@@ -178,6 +184,7 @@ class MainActivity : AppCompatActivity() {
         private const val MAX_RECENT_TABS = 25
         private const val MAX_LIVE_WEBVIEWS = 12
         private const val REDIRECT_ALLOW_WINDOW_MS = 15_000L
+        private const val MENU_PAGE_COUNT = 4
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -203,9 +210,8 @@ class MainActivity : AppCompatActivity() {
         mobileUserAgent = WebSettings.getDefaultUserAgent(this)
 
         AdBlocker.init(applicationContext) {
-            if (!isDestroyed) {
-                if (binding.blocklistScreen.isVisible) refreshBlocklistManagerUi()
-                if (binding.browserMenuScrim.isVisible) syncMenuSwitches()
+            if (!isDestroyed && binding.blocklistScreen.isVisible) {
+                refreshBlocklistManagerUi()
             }
         }
 
@@ -258,6 +264,203 @@ class MainActivity : AppCompatActivity() {
         super.onStop()
         CookieManager.getInstance().flush()
         persistState()
+    }
+
+    // ==================== 4-Page Swipeable Glass Bottom Menu ====================
+
+    private fun setupBrowserMenuSheet() {
+        val iconColor = ContextCompat.getColor(this, R.color.text_primary)
+        binding.btnMenuPower.setImageDrawable(MenuIcons.createDrawable(MenuOptionId.POWER, iconColor))
+        binding.btnMenuCollapse.setImageDrawable(MenuIcons.createDrawable(MenuOptionId.COLLAPSE, iconColor))
+
+        menuPagerAdapter = MenuPagerAdapter { item ->
+            handleBrowserMenuOptionClick(item)
+        }
+
+        binding.vpBrowserMenu.apply {
+            adapter = menuPagerAdapter
+            offscreenPageLimit = MENU_PAGE_COUNT
+            registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
+                override fun onPageSelected(position: Int) {
+                    updateMenuDots(position)
+                }
+            })
+        }
+
+        setupMenuDots()
+        refreshBrowserMenuItems()
+
+        binding.browserMenuScrim.setOnClickListener { setBrowserMenuVisible(false) }
+        binding.btnMenuCollapse.setOnClickListener { setBrowserMenuVisible(false) }
+        binding.btnMenuPower.setOnClickListener {
+            setBrowserMenuVisible(false)
+            CookieManager.getInstance().flush()
+            persistState()
+            MediaPlaybackService.stop(this)
+            finishAffinity()
+        }
+    }
+
+    private fun setupMenuDots() {
+        binding.menuDotsContainer.removeAllViews()
+        menuDotViews.clear()
+        val density = resources.displayMetrics.density
+        val sizePx = (5.5f * density).toInt()
+        val marginPx = (4f * density).toInt()
+
+        for (i in 0 until MENU_PAGE_COUNT) {
+            val dot = View(this).apply {
+                layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
+                    setMargins(marginPx, 0, marginPx, 0)
+                }
+            }
+            binding.menuDotsContainer.addView(dot)
+            menuDotViews.add(dot)
+        }
+        updateMenuDots(0)
+    }
+
+    private fun updateMenuDots(activeIndex: Int) {
+        val activeColor = ContextCompat.getColor(this, R.color.text_primary)
+        val inactiveColor = ContextCompat.getColor(this, R.color.text_secondary)
+        menuDotViews.forEachIndexed { idx, view ->
+            val bg = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (idx == activeIndex) activeColor else inactiveColor)
+            }
+            view.background = bg
+            view.alpha = if (idx == activeIndex) 0.95f else 0.35f
+        }
+    }
+
+    private fun refreshBrowserMenuItems() {
+        val host = currentActiveHost()
+        val activeIsIncognito = tabs.firstOrNull { it.id == activeTabId }?.isIncognito == true
+        val desktopActive = siteSettings.isDesktopModeFor(host)
+        val adBlockActive = siteSettings.isAdBlockEnabledFor(host)
+
+        val page1 = listOf(
+            MenuOptionItem(MenuOptionId.DAY_MODE, "Day mode"),
+            MenuOptionItem(MenuOptionId.BOOKMARKS, "Bookmarks"),
+            MenuOptionItem(MenuOptionId.HISTORY, "History"),
+            MenuOptionItem(MenuOptionId.DOWNLOADS, "Downloads"),
+            MenuOptionItem(MenuOptionId.INCOGNITO_MODE, "Incognito\nmode", isActive = activeIsIncognito),
+            MenuOptionItem(MenuOptionId.SHARE, "Share"),
+            MenuOptionItem(MenuOptionId.ADD_BOOKMARK, "Add\nbookmark"),
+            MenuOptionItem(MenuOptionId.DESKTOP_SITE, "Desktop site", isActive = desktopActive),
+            MenuOptionItem(MenuOptionId.TOOLS, "Tools"),
+            MenuOptionItem(MenuOptionId.SETTINGS, "Settings")
+        )
+
+        val page2 = listOf(
+            MenuOptionItem(MenuOptionId.FIND_IN_PAGE, "Find in page"),
+            MenuOptionItem(MenuOptionId.SAVE, "Save"),
+            MenuOptionItem(MenuOptionId.SAVED_PAGES, "Saved pages"),
+            MenuOptionItem(MenuOptionId.TRANSLATE, "Translate"),
+            MenuOptionItem(MenuOptionId.VIEW_SOURCE, "View source"),
+            MenuOptionItem(MenuOptionId.FULL_SCREEN, "Full-screen"),
+            MenuOptionItem(MenuOptionId.SHOW_IMAGES, "Show\nimages"),
+            MenuOptionItem(MenuOptionId.RESOURCE_SNIFFER, "Resource\nsniffer"),
+            MenuOptionItem(MenuOptionId.USER_AGENT, "User-agent"),
+            MenuOptionItem(MenuOptionId.NETWORK_LOG, "Network log")
+        )
+
+        val page3 = listOf(
+            MenuOptionItem(MenuOptionId.SCAN_QR, "Scan QR\ncode"),
+            MenuOptionItem(MenuOptionId.ADD_TO_HOME, "Add to home\nscreen"),
+            MenuOptionItem(MenuOptionId.READ_ALOUD, "Read aloud"),
+            MenuOptionItem(MenuOptionId.AI, "AI"),
+            MenuOptionItem(MenuOptionId.ORIENTATION, "Orientation"),
+            MenuOptionItem(MenuOptionId.AD_BLOCKING, "Ad blocking", isActive = adBlockActive),
+            MenuOptionItem(MenuOptionId.MARK_AS_AD, "Mark as ad", isDimmed = true),
+            MenuOptionItem(MenuOptionId.TEXT_SIZE, "Text size"),
+            MenuOptionItem(MenuOptionId.CLEAR_DATA, "Clear data"),
+            MenuOptionItem(MenuOptionId.CUSTOMIZE_MENU, "Customize\nmenu")
+        )
+
+        val page4 = listOf(
+            MenuOptionItem(MenuOptionId.SCRIPTS, "Scripts")
+        )
+
+        menuPagerAdapter.submitPages(listOf(page1, page2, page3, page4))
+    }
+
+    private fun handleBrowserMenuOptionClick(item: MenuOptionItem) {
+        when (item.id) {
+            MenuOptionId.TOOLS -> {
+                binding.vpBrowserMenu.setCurrentItem(1, true)
+                return
+            }
+            MenuOptionId.INCOGNITO_MODE -> {
+                setBrowserMenuVisible(false)
+                openNewTab(incognito = true)
+            }
+            MenuOptionId.SHARE -> {
+                setBrowserMenuVisible(false)
+                val cleanUrl = AdBlocker.cleanTrackingUrl(currentActiveUrl())
+                val intent = Intent(Intent.ACTION_SEND).apply {
+                    type = "text/plain"
+                    putExtra(Intent.EXTRA_TEXT, cleanUrl)
+                }
+                runCatching { startActivity(Intent.createChooser(intent, "Share link")) }
+            }
+            MenuOptionId.DESKTOP_SITE -> {
+                val host = currentActiveHost()
+                val next = !siteSettings.isDesktopModeFor(host)
+                siteSettings.setSiteDesktopMode(host, next)
+                setBrowserMenuVisible(false)
+                activeWebView()?.let { wv ->
+                    applySiteSettingsToWebView(wv, host)
+                    wv.reload()
+                }
+                Toast.makeText(
+                    this,
+                    if (next) "Desktop site enabled" else "Mobile site enabled",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            MenuOptionId.FIND_IN_PAGE -> {
+                setBrowserMenuVisible(false)
+                setFindInPageVisible(true)
+            }
+            MenuOptionId.AD_BLOCKING,
+            MenuOptionId.SETTINGS -> {
+                setBrowserMenuVisible(false)
+                setBlocklistScreenVisible(true)
+            }
+            MenuOptionId.CLEAR_DATA -> {
+                setBrowserMenuVisible(false)
+                showPanicWipeDialog()
+            }
+            else -> {
+                setBrowserMenuVisible(false)
+                val cleanName = item.label.replace("\n", " ")
+                Toast.makeText(this, "$cleanName — coming in next step", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun setBrowserMenuVisible(visible: Boolean) {
+        if (visible) {
+            hideKeyboard(binding.root)
+            refreshBrowserMenuItems()
+            binding.vpBrowserMenu.setCurrentItem(0, false)
+            updateMenuDots(0)
+            binding.browserMenuScrim.isVisible = true
+            binding.browserMenuCard.animate().cancel()
+            binding.browserMenuCard.alpha = 0f
+            binding.browserMenuCard.translationY = 48f * resources.displayMetrics.density
+            binding.browserMenuCard.animate()
+                .alpha(1f)
+                .translationY(0f)
+                .setDuration(170L)
+                .setInterpolator(DecelerateInterpolator())
+                .start()
+        } else {
+            binding.browserMenuCard.animate().cancel()
+            binding.browserMenuScrim.isVisible = false
+        }
+        updateBackCallbackState()
     }
 
     // ==================== Cross-Tab Back & Forward Navigation ====================
@@ -828,136 +1031,6 @@ class MainActivity : AppCompatActivity() {
         binding.tvNoCustomRules.isVisible = ruleItems.isEmpty()
     }
 
-    // ==================== Glass Browser Menu Sheet & Privacy Controls ====================
-
-    private fun setupBrowserMenuSheet() {
-        binding.browserMenuScrim.setOnClickListener { setBrowserMenuVisible(false) }
-
-        binding.btnMenuShare.setOnClickListener {
-            setBrowserMenuVisible(false)
-            val cleanUrl = AdBlocker.cleanTrackingUrl(currentActiveUrl())
-            val intent = Intent(Intent.ACTION_SEND).apply {
-                type = "text/plain"
-                putExtra(Intent.EXTRA_TEXT, cleanUrl)
-            }
-            runCatching { startActivity(Intent.createChooser(intent, "Share link")) }
-        }
-
-        binding.btnMenuCopy.setOnClickListener {
-            setBrowserMenuVisible(false)
-            val cleanUrl = AdBlocker.cleanTrackingUrl(currentActiveUrl())
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("URL", cleanUrl))
-            Toast.makeText(this, "Clean link copied", Toast.LENGTH_SHORT).show()
-        }
-
-        binding.btnMenuFind.setOnClickListener {
-            setBrowserMenuVisible(false)
-            setFindInPageVisible(true)
-        }
-
-        binding.btnMenuNewIncognito.setOnClickListener {
-            setBrowserMenuVisible(false)
-            openNewTab(incognito = true)
-        }
-
-        binding.btnMenuBlocklists.setOnClickListener {
-            setBrowserMenuVisible(false)
-            setBlocklistScreenVisible(true)
-        }
-
-        binding.switchSiteAdBlock.setOnCheckedChangeListener { _, isChecked ->
-            if (isBindingMenuSwitches) return@setOnCheckedChangeListener
-            val host = currentActiveHost()
-            siteSettings.setSiteAdBlock(host, isChecked)
-            if (isChecked && !siteSettings.globalAdBlockEnabled) {
-                siteSettings.setGlobalAdBlock(true)
-                syncMenuSwitches()
-            }
-            activeWebView()?.reload()
-        }
-
-        binding.switchSiteDesktop.setOnCheckedChangeListener { _, isChecked ->
-            if (isBindingMenuSwitches) return@setOnCheckedChangeListener
-            val host = currentActiveHost()
-            siteSettings.setSiteDesktopMode(host, isChecked)
-            activeWebView()?.let { wv ->
-                applySiteSettingsToWebView(wv, host)
-                wv.reload()
-            }
-        }
-
-        binding.switchSiteJs.setOnCheckedChangeListener { _, isChecked ->
-            if (isBindingMenuSwitches) return@setOnCheckedChangeListener
-            val host = currentActiveHost()
-            siteSettings.setSiteJavaScript(host, isChecked)
-            activeWebView()?.let { wv ->
-                applySiteSettingsToWebView(wv, host)
-                wv.reload()
-            }
-        }
-
-        binding.switchGlobalAskRedirect.setOnCheckedChangeListener { _, isChecked ->
-            if (isBindingMenuSwitches) return@setOnCheckedChangeListener
-            siteSettings.setAskBeforeRedirect(isChecked)
-        }
-
-        binding.switchGlobalPopupBlock.setOnCheckedChangeListener { _, isChecked ->
-            if (isBindingMenuSwitches) return@setOnCheckedChangeListener
-            siteSettings.setPopupBlock(isChecked)
-            applyPopupSettingToAllWebViews()
-        }
-
-        binding.switchGlobalHttps.setOnCheckedChangeListener { _, isChecked ->
-            if (isBindingMenuSwitches) return@setOnCheckedChangeListener
-            siteSettings.setHttpsOnly(isChecked)
-            Toast.makeText(
-                this,
-                if (isChecked) "HTTPS-Only enabled" else "HTTPS-Only disabled",
-                Toast.LENGTH_SHORT
-            ).show()
-        }
-
-        binding.switchGlobalAdBlock.setOnCheckedChangeListener { _, isChecked ->
-            if (isBindingMenuSwitches) return@setOnCheckedChangeListener
-            siteSettings.setGlobalAdBlock(isChecked)
-            syncMenuSwitches()
-            activeWebView()?.reload()
-        }
-
-        binding.btnMenuWipeAll.setOnClickListener {
-            setBrowserMenuVisible(false)
-            showPanicWipeDialog()
-        }
-    }
-
-    private fun setBrowserMenuVisible(visible: Boolean) {
-        binding.browserMenuScrim.isVisible = visible
-        if (visible) {
-            hideKeyboard(binding.root)
-            syncMenuSwitches()
-        }
-        updateBackCallbackState()
-    }
-
-    private fun syncMenuSwitches() {
-        val host = currentActiveHost()
-        val blocked = tabBlockedCounts[activeTabId]?.get() ?: 0
-        binding.tvMenuSiteHost.text = host.ifBlank { defaultSearchEngine.domain }
-        binding.tvMenuBlockedBadge.text = "$blocked blocked"
-        binding.tvMenuBlocklistSummary.text = "${AdBlocker.getTotalActiveRuleCount()} rules"
-
-        isBindingMenuSwitches = true
-        binding.switchSiteAdBlock.isChecked = siteSettings.isAdBlockEnabledFor(host)
-        binding.switchSiteDesktop.isChecked = siteSettings.isDesktopModeFor(host)
-        binding.switchSiteJs.isChecked = siteSettings.isJavaScriptEnabledFor(host)
-        binding.switchGlobalAskRedirect.isChecked = siteSettings.askBeforeRedirectEnabled
-        binding.switchGlobalPopupBlock.isChecked = siteSettings.popupBlockEnabled
-        binding.switchGlobalHttps.isChecked = siteSettings.httpsOnlyEnabled
-        binding.switchGlobalAdBlock.isChecked = siteSettings.globalAdBlockEnabled
-        isBindingMenuSwitches = false
-    }
-
     @SuppressLint("SetJavaScriptEnabled")
     private fun applySiteSettingsToWebView(wv: WebView, host: String) {
         val jsEnabled = siteSettings.isJavaScriptEnabledFor(host)
@@ -976,8 +1049,8 @@ class MainActivity : AppCompatActivity() {
 
     private fun showPanicWipeDialog() {
         showGlassConfirmDialog(
-            title = "Panic Wipe?",
-            message = "This will immediately close all tabs, stop media, and erase cookies, cache, storage, and history."
+            title = "Clear browsing data?",
+            message = "This will close all tabs, stop media, and erase cookies, cache, storage, and search history."
         ) {
             MediaPlaybackService.stop(this)
             liveWebViews.values.forEach { wv ->
@@ -1010,7 +1083,7 @@ class MainActivity : AppCompatActivity() {
             )
             tabs.add(fresh)
             activateTab(fresh.id)
-            Toast.makeText(this, "All browsing data wiped", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "All browsing data cleared", Toast.LENGTH_SHORT).show()
         }
     }
 
