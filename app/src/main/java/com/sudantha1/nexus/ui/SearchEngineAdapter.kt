@@ -1,20 +1,24 @@
 package com.sudantha1.nexus.ui
 
+import android.graphics.Bitmap
 import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.ListAdapter
 import androidx.recyclerview.widget.RecyclerView
+import com.sudantha1.nexus.R
 import com.sudantha1.nexus.databinding.ItemSearchEngineBinding
 import com.sudantha1.nexus.model.SearchEngine
 
 data class SearchEngineItem(
     val engine: SearchEngine,
-    val isSelected: Boolean
+    val isSelected: Boolean,
+    val iconVersion: Int = 0
 )
 
 class SearchEngineAdapter(
+    private val iconProvider: (SearchEngine) -> Bitmap?,
     private val onEngineSelected: (SearchEngine) -> Unit
 ) : ListAdapter<SearchEngineItem, SearchEngineAdapter.EngineViewHolder>(DiffCallback) {
 
@@ -36,7 +40,12 @@ class SearchEngineAdapter(
     ) : RecyclerView.ViewHolder(binding.root) {
 
         fun bind(item: SearchEngineItem) {
-            binding.ivEngineLogo.setImageResource(item.engine.iconRes)
+            val logo = iconProvider(item.engine)
+            if (logo != null) {
+                binding.ivEngineLogo.setImageBitmap(logo)
+            } else {
+                binding.ivEngineLogo.setImageResource(R.drawable.ic_globe)
+            }
             binding.tvEngineName.text = item.engine.displayName
             binding.tvEngineDomain.text = item.engine.domain
             binding.ivEngineSelected.visibility = if (item.isSelected) View.VISIBLE else View.INVISIBLE
