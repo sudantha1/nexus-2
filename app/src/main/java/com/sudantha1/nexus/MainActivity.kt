@@ -15,6 +15,8 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.Message
 import android.speech.RecognizerIntent
 import android.view.KeyEvent
@@ -58,8 +60,10 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.sudantha1.nexus.data.BrowserStorage
 import com.sudantha1.nexus.data.EngineIconLoader
+import com.sudantha1.nexus.data.SiteIconFetcher
 import com.sudantha1.nexus.databinding.ActivityMainBinding
 import com.sudantha1.nexus.databinding.DialogNexusConfirmBinding
+import com.sudantha1.nexus.databinding.DialogRedirectConfirmBinding
 import com.sudantha1.nexus.media.BackgroundWebView
 import com.sudantha1.nexus.media.MediaBridgeJs
 import com.sudantha1.nexus.media.MediaController
@@ -94,6 +98,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var storage: BrowserStorage
     private lateinit var siteSettings: SiteSettingsManager
     private lateinit var engineIconLoader: EngineIconLoader
+    private lateinit var siteIconFetcher: SiteIconFetcher
     private lateinit var tabAdapter: TabAdapter
     private lateinit var groupAdapter: TabGroupAdapter
     private lateinit var suggestionAdapter: SearchSuggestionAdapter
@@ -103,12 +108,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var backCallback: OnBackPressedCallback
     private lateinit var mobileUserAgent: String
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val liveWebViews = LinkedHashMap<String, BackgroundWebView>(16, 0.75f, true)
     private val hibernatedStates = mutableMapOf<String, Bundle>()
     private val tabCurrentHosts = ConcurrentHashMap<String, String>()
     private val tabBlockedCounts = ConcurrentHashMap<String, AtomicInteger>()
     private val httpsBypassHosts = ConcurrentHashMap.newKeySet<String>()
-    private val userTypedHosts = ConcurrentHashMap<String, Long>()
+    private val allowedRedirectRoots = ConcurrentHashMap<String, Long>()
 
     private val tabs = mutableListOf<BrowserTab>()
     private val recentClosedTabs = ArrayDeque<BrowserTab>()
@@ -131,6 +137,7 @@ class MainActivity : AppCompatActivity() {
     private var isUpdatingBlocklists: Boolean = false
     private var askedNotificationPermission: Boolean = false
 
+    private var activeRedirectDialog: AlertDialog? = null
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -166,17 +173,13 @@ class MainActivity : AppCompatActivity() {
     companion object {
         private const val MAX_RECENT_TABS = 25
         private const val MAX_LIVE_WEBVIEWS = 12
+        private const val REDIRECT_ALLOW_WINDOW_MS = 15_000L
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
-        private const val PRESET_HAGEZI =
-            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/light.txt"
-        private const val PRESET_ADGUARD =
-            "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt"
-        private const val PRESET_PETER =
-            "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext"
-        private const val PRESET_STEVEN =
-            "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
+        private val TWO_PART_SLDS = hashSetOf(
+            "co", "com", "org", "net", "gov", "edu", "ac"
+        )
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -192,6 +195,7 @@ class MainActivity : AppCompatActivity() {
         storage = BrowserStorage(this)
         siteSettings = SiteSettingsManager(this)
         engineIconLoader = EngineIconLoader(this)
+        siteIconFetcher = SiteIconFetcher()
         mobileUserAgent = WebSettings.getDefaultUserAgent(this)
 
         AdBlocker.init(applicationContext) {
@@ -252,6 +256,175 @@ class MainActivity : AppCompatActivity() {
         persistState()
     }
 
+    // ==================== Redirect Confirmation Popup ====================
+
+    private fun extractRootDomain(host: String): String {
+        val clean = host.trim().lowercase().removePrefix("www.")
+        if (clean.isEmpty() || clean.all { it.isDigit() || it == '.' }) return clean
+        val parts = clean.split('.')
+        if (parts.size <= 2) return clean
+        val last = parts.last()
+        val secondLast = parts[parts.size - 2]
+        return if (last.length == 2 && secondLast in TWO_PART_SLDS && parts.size >= 3) {
+            "${parts[parts.size - 3]}.$secondLast.$last"
+        } else {
+            "$secondLast.$last"
+        }
+    }
+
+    private fun markHostAllowed(host: String) {
+        val root = extractRootDomain(host)
+        if (root.isNotEmpty()) {
+            allowedRedirectRoots[root] = System.currentTimeMillis()
+        }
+    }
+
+    private fun isHostRecentlyAllowed(host: String): Boolean {
+        val root = extractRootDomain(host)
+        val ts = allowedRedirectRoots[root] ?: return false
+        return (System.currentTimeMillis() - ts) < REDIRECT_ALLOW_WINDOW_MS
+    }
+
+    private fun prepareFinalNavigationUrl(rawUrl: String): String {
+        val cleaned = AdBlocker.cleanTrackingUrl(rawUrl)
+        if (cleaned.startsWith("http://") && siteSettings.httpsOnlyEnabled) {
+            val uri = runCatching { Uri.parse(cleaned) }.getOrNull()
+            val host = uri?.host?.lowercase()?.removePrefix("www.").orEmpty()
+            if (!AdBlocker.isLocalHost(uri?.host) && !httpsBypassHosts.contains(host)) {
+                return "https://" + cleaned.removePrefix("http://")
+            }
+        }
+        return cleaned
+    }
+
+    private fun showRedirectConfirmDialog(
+        targetUrl: String,
+        targetHost: String,
+        tabId: String,
+        openInNewTab: Boolean,
+        isIncognito: Boolean
+    ) {
+        if (isDestroyed || isFinishing) return
+        if (activeRedirectDialog?.isShowing == true) return
+
+        val dialogBinding = DialogRedirectConfirmBinding.inflate(layoutInflater)
+        dialogBinding.tvRedirectDomain.text = targetHost.ifBlank { targetUrl }
+        dialogBinding.ivRedirectLogo.setImageResource(R.drawable.ic_globe)
+
+        val dialog = AlertDialog.Builder(this)
+            .setView(dialogBinding.root)
+            .create()
+
+        dialog.window?.setBackgroundDrawableResource(android.R.color.transparent)
+        activeRedirectDialog = dialog
+
+        siteIconFetcher.fetchIcon(targetHost) { bitmap ->
+            if (!isDestroyed && dialog.isShowing) {
+                dialogBinding.ivRedirectLogo.setImageBitmap(bitmap)
+            }
+        }
+
+        dialogBinding.btnRedirectCancel.setOnClickListener {
+            dialog.dismiss()
+        }
+
+        dialogBinding.btnRedirectAllow.setOnClickListener {
+            dialog.dismiss()
+            markHostAllowed(targetHost)
+            val finalUrl = prepareFinalNavigationUrl(targetUrl)
+            if (openInNewTab) {
+                openNewTab(incognito = isIncognito, url = finalUrl)
+            } else {
+                val wv = liveWebViews[tabId] ?: activeWebView()
+                if (wv != null) {
+                    tabCurrentHosts[tabId] = targetHost
+                    applySiteSettingsToWebView(wv, targetHost)
+                    wv.loadUrl(finalUrl)
+                }
+            }
+        }
+
+        dialog.setOnDismissListener {
+            if (activeRedirectDialog === dialog) {
+                activeRedirectDialog = null
+            }
+        }
+        dialog.show()
+    }
+
+    private fun handleWindowOpenUrl(url: String, tabId: String, isIncognito: Boolean) {
+        val cleanUrl = prepareFinalNavigationUrl(url)
+        val targetHost = extractMainDomain(cleanUrl)
+        val currentHost = tabCurrentHosts[tabId].orEmpty()
+
+        val isCrossDomain = currentHost.isNotEmpty() &&
+            targetHost.isNotEmpty() &&
+            extractRootDomain(targetHost) != extractRootDomain(currentHost)
+
+        if (siteSettings.askBeforeRedirectEnabled &&
+            isCrossDomain &&
+            !isHostRecentlyAllowed(targetHost)
+        ) {
+            showRedirectConfirmDialog(
+                targetUrl = cleanUrl,
+                targetHost = targetHost,
+                tabId = tabId,
+                openInNewTab = true,
+                isIncognito = isIncognito
+            )
+        } else {
+            markHostAllowed(targetHost)
+            openNewTab(incognito = isIncognito, url = cleanUrl)
+        }
+    }
+
+    private fun capturePopupUrlAndHandle(
+        resultMsg: Message?,
+        tabId: String,
+        isIncognito: Boolean
+    ): Boolean {
+        val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
+        val tempWebView = WebView(this)
+        var handled = false
+
+        fun cleanupAndDispatch(capturedUrl: String?) {
+            if (handled) return
+            handled = true
+            mainHandler.post {
+                runCatching {
+                    tempWebView.stopLoading()
+                    tempWebView.destroy()
+                }
+                if (!capturedUrl.isNullOrBlank() &&
+                    (capturedUrl.startsWith("http://") || capturedUrl.startsWith("https://"))
+                ) {
+                    handleWindowOpenUrl(capturedUrl, tabId, isIncognito)
+                }
+            }
+        }
+
+        tempWebView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean {
+                cleanupAndDispatch(request?.url?.toString())
+                return true
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                cleanupAndDispatch(url)
+            }
+        }
+
+        // Safety cleanup in case popup never loads a URL
+        mainHandler.postDelayed({ cleanupAndDispatch(null) }, 4000L)
+
+        transport.webView = tempWebView
+        resultMsg.sendToTarget()
+        return true
+    }
+
     // ==================== Fullscreen HTML5 Video ====================
 
     private fun enterFullscreenVideo(view: View?, callback: WebChromeClient.CustomViewCallback?) {
@@ -298,7 +471,7 @@ class MainActivity : AppCompatActivity() {
         updateBackCallbackState()
     }
 
-    // ==================== Custom Blocklist & Popup Manager ====================
+    // ==================== Custom Blocklist & Redirect Settings ====================
 
     private fun setupBlocklistManager() {
         subscriptionAdapter = BlocklistAdapter(
@@ -342,7 +515,12 @@ class MainActivity : AppCompatActivity() {
             triggerBlocklistSync()
         }
 
-        binding.switchPopupBlocker.setOnCheckedChangeListener { _, isChecked ->
+        binding.switchSettingsAskRedirect.setOnCheckedChangeListener { _, isChecked ->
+            if (isBindingMenuSwitches) return@setOnCheckedChangeListener
+            siteSettings.setAskBeforeRedirect(isChecked)
+        }
+
+        binding.switchSettingsPopupBlock.setOnCheckedChangeListener { _, isChecked ->
             if (isBindingMenuSwitches) return@setOnCheckedChangeListener
             siteSettings.setPopupBlock(isChecked)
         }
@@ -361,19 +539,6 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        binding.chipPresetHagezi.setOnClickListener {
-            addPresetBlocklist("HaGeZi Light", PRESET_HAGEZI)
-        }
-        binding.chipPresetAdguard.setOnClickListener {
-            addPresetBlocklist("AdGuard DNS Filter", PRESET_ADGUARD)
-        }
-        binding.chipPresetPeter.setOnClickListener {
-            addPresetBlocklist("Peter Lowe's Ad List", PRESET_PETER)
-        }
-        binding.chipPresetSteven.setOnClickListener {
-            addPresetBlocklist("StevenBlack Hosts", PRESET_STEVEN)
-        }
-
         binding.btnAddCustomRule.setOnClickListener {
             val rule = binding.etCustomRule.text.toString().trim()
             if (rule.isEmpty()) return@setOnClickListener
@@ -386,16 +551,6 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Rule already exists or invalid", Toast.LENGTH_SHORT).show()
             }
         }
-    }
-
-    private fun addPresetBlocklist(name: String, url: String) {
-        val added = AdBlocker.addSubscription(url, name)
-        if (added == null) {
-            Toast.makeText(this, "$name is already added", Toast.LENGTH_SHORT).show()
-            return
-        }
-        refreshBlocklistManagerUi()
-        triggerBlocklistSync()
     }
 
     private fun triggerBlocklistSync() {
@@ -422,17 +577,17 @@ class MainActivity : AppCompatActivity() {
             refreshBlocklistManagerUi()
         } else {
             hideKeyboard(binding.root)
-            activeWebView()?.reload()
         }
         updateBackCallbackState()
     }
 
     private fun refreshBlocklistManagerUi() {
         val total = AdBlocker.getTotalActiveRuleCount()
-        binding.tvBlocklistStats.text = "$total active block rules"
+        binding.tvBlocklistStats.text = "$total custom rules active"
 
         isBindingMenuSwitches = true
-        binding.switchPopupBlocker.isChecked = siteSettings.popupBlockEnabled
+        binding.switchSettingsAskRedirect.isChecked = siteSettings.askBeforeRedirectEnabled
+        binding.switchSettingsPopupBlock.isChecked = siteSettings.popupBlockEnabled
         isBindingMenuSwitches = false
 
         val subItems = AdBlocker.getSubscriptions().map { sub ->
@@ -529,6 +684,16 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        binding.switchGlobalAskRedirect.setOnCheckedChangeListener { _, isChecked ->
+            if (isBindingMenuSwitches) return@setOnCheckedChangeListener
+            siteSettings.setAskBeforeRedirect(isChecked)
+        }
+
+        binding.switchGlobalPopupBlock.setOnCheckedChangeListener { _, isChecked ->
+            if (isBindingMenuSwitches) return@setOnCheckedChangeListener
+            siteSettings.setPopupBlock(isChecked)
+        }
+
         binding.switchGlobalHttps.setOnCheckedChangeListener { _, isChecked ->
             if (isBindingMenuSwitches) return@setOnCheckedChangeListener
             siteSettings.setHttpsOnly(isChecked)
@@ -572,6 +737,8 @@ class MainActivity : AppCompatActivity() {
         binding.switchSiteAdBlock.isChecked = siteSettings.isAdBlockEnabledFor(host)
         binding.switchSiteDesktop.isChecked = siteSettings.isDesktopModeFor(host)
         binding.switchSiteJs.isChecked = siteSettings.isJavaScriptEnabledFor(host)
+        binding.switchGlobalAskRedirect.isChecked = siteSettings.askBeforeRedirectEnabled
+        binding.switchGlobalPopupBlock.isChecked = siteSettings.popupBlockEnabled
         binding.switchGlobalHttps.isChecked = siteSettings.httpsOnlyEnabled
         binding.switchGlobalAdBlock.isChecked = siteSettings.globalAdBlockEnabled
         isBindingMenuSwitches = false
@@ -631,38 +798,18 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ==================== JS Ad/Popup Shield Bridge ====================
+    // ==================== JS Popup Guard Bridge ====================
 
-    private inner class WebAdShieldBridge(private val tabId: String) {
-        @JavascriptInterface
-        fun isShieldEnabled(): Boolean {
-            val host = tabCurrentHosts[tabId].orEmpty()
-            return siteSettings.isAdBlockEnabledFor(host)
-        }
-
+    private inner class WebPopupGuardBridge(private val tabId: String) {
         @JavascriptInterface
         fun isPopupBlockEnabled(): Boolean {
-            val host = tabCurrentHosts[tabId].orEmpty()
-            return siteSettings.isAdBlockEnabledFor(host) && siteSettings.popupBlockEnabled
+            return siteSettings.popupBlockEnabled
         }
 
         @JavascriptInterface
-        fun shouldBlockUrl(url: String?): Boolean {
-            if (url.isNullOrBlank()) return false
-            val host = tabCurrentHosts[tabId].orEmpty()
-            if (!siteSettings.isAdBlockEnabledFor(host)) return false
-            return AdBlocker.shouldBlockUrlString(url, host)
-        }
-
-        @JavascriptInterface
-        fun onPopupOrAdBlocked() {
+        fun onPopupBlocked() {
             tabBlockedCounts.getOrPut(tabId) { AtomicInteger(0) }.incrementAndGet()
         }
-    }
-
-    private fun isRecentlyUserTyped(host: String): Boolean {
-        val ts = userTypedHosts[host.lowercase().removePrefix("www.")] ?: return false
-        return (System.currentTimeMillis() - ts) < 15_000L
     }
 
     // ==================== Find in Page ====================
@@ -918,6 +1065,7 @@ class MainActivity : AppCompatActivity() {
 
         val host = extractMainDomain(tab.url)
         tabCurrentHosts[tab.id] = host
+        markHostAllowed(host)
         applySiteSettingsToWebView(wv, host)
 
         val savedBundle = hibernatedStates.remove(tab.id)
@@ -945,7 +1093,7 @@ class MainActivity : AppCompatActivity() {
 
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, !isIncognito)
             addJavascriptInterface(WebMediaBridge(tabId), "NexusMediaBridge")
-            addJavascriptInterface(WebAdShieldBridge(tabId), "NexusAdShield")
+            addJavascriptInterface(WebPopupGuardBridge(tabId), "NexusAdShield")
 
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 runCatching {
@@ -1009,13 +1157,22 @@ class MainActivity : AppCompatActivity() {
                     val targetHost = uri.host?.lowercase()?.removePrefix("www.").orEmpty()
                     val currentHost = tabCurrentHosts[tabId].orEmpty()
 
-                    // Block pop-under / betting / ad main-frame redirects (e.g. 1xlite-3074.pro)
-                    if (siteSettings.isAdBlockEnabledFor(currentHost) &&
-                        siteSettings.popupBlockEnabled &&
-                        !isRecentlyUserTyped(targetHost) &&
-                        AdBlocker.shouldBlockNavigation(uri, currentHost)
+                    // Ask user before redirecting to a different main domain (when enabled)
+                    val isCrossDomain = currentHost.isNotEmpty() &&
+                        targetHost.isNotEmpty() &&
+                        extractRootDomain(targetHost) != extractRootDomain(currentHost)
+
+                    if (siteSettings.askBeforeRedirectEnabled &&
+                        isCrossDomain &&
+                        !isHostRecentlyAllowed(targetHost)
                     ) {
-                        tabBlockedCounts.getOrPut(tabId) { AtomicInteger(0) }.incrementAndGet()
+                        showRedirectConfirmDialog(
+                            targetUrl = rawUrl,
+                            targetHost = targetHost,
+                            tabId = tabId,
+                            openInNewTab = false,
+                            isIncognito = isIncognito
+                        )
                         return true
                     }
 
@@ -1145,34 +1302,28 @@ class MainActivity : AppCompatActivity() {
                     isUserGesture: Boolean,
                     resultMsg: Message?
                 ): Boolean {
-                    val pageHost = tabCurrentHosts[tabId].orEmpty()
-                    val shieldOn = siteSettings.isAdBlockEnabledFor(pageHost) &&
-                        siteSettings.popupBlockEnabled
-
                     val hit = view?.hitTestResult
-                    val targetUrl = hit?.extra?.trim().orEmpty()
-                    val isRealAnchor = hit?.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
-                        hit?.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+                    val hitUrl = hit?.extra?.trim().orEmpty()
+                    val isRealAnchor = (hit?.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                        hit?.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE) &&
+                        (hitUrl.startsWith("http://") || hitUrl.startsWith("https://"))
 
-                    if (shieldOn) {
-                        // Kill script popups, non-anchor pop-unders, and blocked ad links
-                        if (!isUserGesture || !isRealAnchor || targetUrl.isEmpty()) {
+                    if (siteSettings.popupBlockEnabled) {
+                        // Block automatic/script popups; allow legitimate user-tapped links
+                        if (!isUserGesture || !isRealAnchor) {
                             tabBlockedCounts.getOrPut(tabId) { AtomicInteger(0) }.incrementAndGet()
                             return false
                         }
-                        val targetUri = runCatching { Uri.parse(targetUrl) }.getOrNull()
-                        if (AdBlocker.shouldBlockNavigation(targetUri, pageHost)) {
-                            tabBlockedCounts.getOrPut(tabId) { AtomicInteger(0) }.incrementAndGet()
-                            return false
-                        }
+                        handleWindowOpenUrl(hitUrl, tabId, isIncognito)
+                        return false
                     }
 
-                    // Legitimate target="_blank" link -> open safely in a new tab
-                    if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
-                        val cleanUrl = AdBlocker.cleanTrackingUrl(targetUrl)
-                        openNewTab(incognito = isIncognito, url = cleanUrl)
+                    // Popup blocker is OFF -> handle cleanly (and ask before redirect if enabled)
+                    if (isRealAnchor) {
+                        handleWindowOpenUrl(hitUrl, tabId, isIncognito)
+                        return false
                     }
-                    return false
+                    return capturePopupUrlAndHandle(resultMsg, tabId, isIncognito)
                 }
 
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
@@ -1623,7 +1774,7 @@ class MainActivity : AppCompatActivity() {
 
         val targetUrl = AdBlocker.cleanTrackingUrl(rawTarget)
         val targetHost = extractMainDomain(targetUrl)
-        userTypedHosts[targetHost.lowercase()] = System.currentTimeMillis()
+        markHostAllowed(targetHost)
 
         setSearchOverlayVisible(false)
         activeWebView()?.let { wv ->
@@ -2242,6 +2393,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        activeRedirectDialog?.dismiss()
         exitFullscreenVideo()
         CookieManager.getInstance().flush()
         persistState()
@@ -2249,6 +2401,7 @@ class MainActivity : AppCompatActivity() {
         MediaController.detach()
         suggestExecutor.shutdownNow()
         engineIconLoader.shutdown()
+        siteIconFetcher.shutdown()
         binding.webContainer.removeAllViews()
         liveWebViews.values.forEach { it.destroy() }
         liveWebViews.clear()
