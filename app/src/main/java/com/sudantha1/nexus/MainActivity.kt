@@ -15,6 +15,7 @@ import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
+import android.os.Message
 import android.speech.RecognizerIntent
 import android.view.KeyEvent
 import android.view.View
@@ -70,7 +71,10 @@ import com.sudantha1.nexus.model.SearchSuggestion
 import com.sudantha1.nexus.model.TabGroup
 import com.sudantha1.nexus.model.TabSection
 import com.sudantha1.nexus.privacy.AdBlocker
+import com.sudantha1.nexus.privacy.AdShieldJs
 import com.sudantha1.nexus.privacy.SiteSettingsManager
+import com.sudantha1.nexus.ui.BlocklistAdapter
+import com.sudantha1.nexus.ui.BlocklistRowItem
 import com.sudantha1.nexus.ui.SearchEngineAdapter
 import com.sudantha1.nexus.ui.SearchEngineItem
 import com.sudantha1.nexus.ui.SearchSuggestionAdapter
@@ -94,6 +98,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var groupAdapter: TabGroupAdapter
     private lateinit var suggestionAdapter: SearchSuggestionAdapter
     private lateinit var engineAdapter: SearchEngineAdapter
+    private lateinit var subscriptionAdapter: BlocklistAdapter
+    private lateinit var customRuleAdapter: BlocklistAdapter
     private lateinit var backCallback: OnBackPressedCallback
     private lateinit var mobileUserAgent: String
 
@@ -102,6 +108,7 @@ class MainActivity : AppCompatActivity() {
     private val tabCurrentHosts = ConcurrentHashMap<String, String>()
     private val tabBlockedCounts = ConcurrentHashMap<String, AtomicInteger>()
     private val httpsBypassHosts = ConcurrentHashMap.newKeySet<String>()
+    private val userTypedHosts = ConcurrentHashMap<String, Long>()
 
     private val tabs = mutableListOf<BrowserTab>()
     private val recentClosedTabs = ArrayDeque<BrowserTab>()
@@ -121,9 +128,9 @@ class MainActivity : AppCompatActivity() {
     private var isGridMode: Boolean = false
     private var isPageLoading: Boolean = false
     private var isBindingMenuSwitches: Boolean = false
+    private var isUpdatingBlocklists: Boolean = false
     private var askedNotificationPermission: Boolean = false
 
-    // Fullscreen HTML5 Video state
     private var fullscreenView: View? = null
     private var fullscreenCallback: WebChromeClient.CustomViewCallback? = null
 
@@ -161,6 +168,15 @@ class MainActivity : AppCompatActivity() {
         private const val MAX_LIVE_WEBVIEWS = 12
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+        private const val PRESET_HAGEZI =
+            "https://raw.githubusercontent.com/hagezi/dns-blocklists/main/domains/light.txt"
+        private const val PRESET_ADGUARD =
+            "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt"
+        private const val PRESET_PETER =
+            "https://pgl.yoyo.org/adservers/serverlist.php?hostformat=hosts&showintro=0&mimetype=plaintext"
+        private const val PRESET_STEVEN =
+            "https://raw.githubusercontent.com/StevenBlack/hosts/master/hosts"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -178,6 +194,13 @@ class MainActivity : AppCompatActivity() {
         engineIconLoader = EngineIconLoader(this)
         mobileUserAgent = WebSettings.getDefaultUserAgent(this)
 
+        AdBlocker.init(applicationContext) {
+            if (!isDestroyed) {
+                if (binding.blocklistScreen.isVisible) refreshBlocklistManagerUi()
+                if (binding.browserMenuScrim.isVisible) syncMenuSwitches()
+            }
+        }
+
         defaultSearchEngine = storage.getDefaultEngine()
         searchHistory.addAll(storage.loadSearchHistory())
         tabGroups.addAll(storage.loadGroups())
@@ -189,6 +212,7 @@ class MainActivity : AppCompatActivity() {
         setupPredictiveBack()
         setupMediaController()
         setupBrowserMenuSheet()
+        setupBlocklistManager()
         setupFindInPage()
         setupSearchOverlay()
         setupTabManager()
@@ -208,6 +232,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleNotificationTabIntent(intent: Intent?) {
         val targetTabId = intent?.getStringExtra(MediaPlaybackService.EXTRA_TAB_ID) ?: return
         if (tabs.any { it.id == targetTabId }) {
+            setBlocklistScreenVisible(false)
             setBrowserMenuVisible(false)
             setSearchOverlayVisible(false)
             setTabManagerVisible(false)
@@ -230,11 +255,7 @@ class MainActivity : AppCompatActivity() {
     // ==================== Fullscreen HTML5 Video ====================
 
     private fun enterFullscreenVideo(view: View?, callback: WebChromeClient.CustomViewCallback?) {
-        if (view == null) {
-            callback?.onCustomViewHidden()
-            return
-        }
-        if (fullscreenView != null) {
+        if (view == null || fullscreenView != null) {
             callback?.onCustomViewHidden()
             return
         }
@@ -277,6 +298,168 @@ class MainActivity : AppCompatActivity() {
         updateBackCallbackState()
     }
 
+    // ==================== Custom Blocklist & Popup Manager ====================
+
+    private fun setupBlocklistManager() {
+        subscriptionAdapter = BlocklistAdapter(
+            onToggle = { item, enabled ->
+                AdBlocker.toggleSubscription(item.id, enabled) {
+                    if (!isDestroyed) {
+                        refreshBlocklistManagerUi()
+                        Toast.makeText(this, "Blocklists updated", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            },
+            onDelete = { item ->
+                AdBlocker.removeSubscription(item.id) {
+                    if (!isDestroyed) refreshBlocklistManagerUi()
+                }
+            }
+        )
+
+        customRuleAdapter = BlocklistAdapter(
+            onDelete = { item ->
+                AdBlocker.removeManualRule(item.id)
+                refreshBlocklistManagerUi()
+            }
+        )
+
+        binding.rvBlocklistUrls.apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            adapter = subscriptionAdapter
+            itemAnimator = null
+        }
+
+        binding.rvCustomRules.apply {
+            layoutManager = LinearLayoutManager(this@MainActivity)
+            adapter = customRuleAdapter
+            itemAnimator = null
+        }
+
+        binding.btnCloseBlocklist.setOnClickListener { setBlocklistScreenVisible(false) }
+
+        binding.btnUpdateBlocklists.setOnClickListener {
+            triggerBlocklistSync()
+        }
+
+        binding.switchPopupBlocker.setOnCheckedChangeListener { _, isChecked ->
+            if (isBindingMenuSwitches) return@setOnCheckedChangeListener
+            siteSettings.setPopupBlock(isChecked)
+        }
+
+        binding.btnAddBlocklistUrl.setOnClickListener {
+            val url = binding.etBlocklistUrl.text.toString().trim()
+            if (url.isEmpty()) return@setOnClickListener
+            val added = AdBlocker.addSubscription(url)
+            if (added == null) {
+                Toast.makeText(this, "Invalid or duplicate https:// URL", Toast.LENGTH_SHORT).show()
+            } else {
+                binding.etBlocklistUrl.setText("")
+                hideKeyboard(binding.etBlocklistUrl)
+                refreshBlocklistManagerUi()
+                triggerBlocklistSync()
+            }
+        }
+
+        binding.chipPresetHagezi.setOnClickListener {
+            addPresetBlocklist("HaGeZi Light", PRESET_HAGEZI)
+        }
+        binding.chipPresetAdguard.setOnClickListener {
+            addPresetBlocklist("AdGuard DNS Filter", PRESET_ADGUARD)
+        }
+        binding.chipPresetPeter.setOnClickListener {
+            addPresetBlocklist("Peter Lowe's Ad List", PRESET_PETER)
+        }
+        binding.chipPresetSteven.setOnClickListener {
+            addPresetBlocklist("StevenBlack Hosts", PRESET_STEVEN)
+        }
+
+        binding.btnAddCustomRule.setOnClickListener {
+            val rule = binding.etCustomRule.text.toString().trim()
+            if (rule.isEmpty()) return@setOnClickListener
+            if (AdBlocker.addManualRule(rule)) {
+                binding.etCustomRule.setText("")
+                hideKeyboard(binding.etCustomRule)
+                refreshBlocklistManagerUi()
+                Toast.makeText(this, "Blocked: $rule", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Rule already exists or invalid", Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
+    private fun addPresetBlocklist(name: String, url: String) {
+        val added = AdBlocker.addSubscription(url, name)
+        if (added == null) {
+            Toast.makeText(this, "$name is already added", Toast.LENGTH_SHORT).show()
+            return
+        }
+        refreshBlocklistManagerUi()
+        triggerBlocklistSync()
+    }
+
+    private fun triggerBlocklistSync() {
+        if (isUpdatingBlocklists) return
+        isUpdatingBlocklists = true
+        binding.btnUpdateBlocklists.text = "Syncing..."
+        AdBlocker.updateAllSubscriptions { totalDynamic, failedCount ->
+            if (isDestroyed) return@updateAllSubscriptions
+            isUpdatingBlocklists = false
+            binding.btnUpdateBlocklists.text = "Update"
+            refreshBlocklistManagerUi()
+            val msg = if (failedCount > 0) {
+                "Loaded $totalDynamic rules ($failedCount list failed)"
+            } else {
+                "Synced $totalDynamic blocklist domains"
+            }
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun setBlocklistScreenVisible(visible: Boolean) {
+        binding.blocklistScreen.isVisible = visible
+        if (visible) {
+            refreshBlocklistManagerUi()
+        } else {
+            hideKeyboard(binding.root)
+            activeWebView()?.reload()
+        }
+        updateBackCallbackState()
+    }
+
+    private fun refreshBlocklistManagerUi() {
+        val total = AdBlocker.getTotalActiveRuleCount()
+        binding.tvBlocklistStats.text = "$total active block rules"
+
+        isBindingMenuSwitches = true
+        binding.switchPopupBlocker.isChecked = siteSettings.popupBlockEnabled
+        isBindingMenuSwitches = false
+
+        val subItems = AdBlocker.getSubscriptions().map { sub ->
+            val countLabel = if (sub.ruleCount > 0) "${sub.ruleCount} domains • " else ""
+            BlocklistRowItem(
+                id = sub.id,
+                title = sub.name,
+                subtitle = "$countLabel${sub.url}",
+                isToggleable = true,
+                isEnabled = sub.enabled
+            )
+        }
+        subscriptionAdapter.submitList(subItems)
+        binding.tvNoBlocklistUrls.isVisible = subItems.isEmpty()
+
+        val ruleItems = AdBlocker.getManualRules().map { rule ->
+            BlocklistRowItem(
+                id = rule,
+                title = rule,
+                subtitle = if (rule.startsWith("*")) "Keyword filter" else "Domain / URL block",
+                isToggleable = false
+            )
+        }
+        customRuleAdapter.submitList(ruleItems)
+        binding.tvNoCustomRules.isVisible = ruleItems.isEmpty()
+    }
+
     // ==================== Glass Browser Menu Sheet & Privacy Controls ====================
 
     private fun setupBrowserMenuSheet() {
@@ -308,6 +491,11 @@ class MainActivity : AppCompatActivity() {
         binding.btnMenuNewIncognito.setOnClickListener {
             setBrowserMenuVisible(false)
             openNewTab(incognito = true)
+        }
+
+        binding.btnMenuBlocklists.setOnClickListener {
+            setBrowserMenuVisible(false)
+            setBlocklistScreenVisible(true)
         }
 
         binding.switchSiteAdBlock.setOnCheckedChangeListener { _, isChecked ->
@@ -378,6 +566,7 @@ class MainActivity : AppCompatActivity() {
         val blocked = tabBlockedCounts[activeTabId]?.get() ?: 0
         binding.tvMenuSiteHost.text = host.ifBlank { defaultSearchEngine.domain }
         binding.tvMenuBlockedBadge.text = "$blocked blocked"
+        binding.tvMenuBlocklistSummary.text = "${AdBlocker.getTotalActiveRuleCount()} rules"
 
         isBindingMenuSwitches = true
         binding.switchSiteAdBlock.isChecked = siteSettings.isAdBlockEnabledFor(host)
@@ -440,6 +629,40 @@ class MainActivity : AppCompatActivity() {
             activateTab(fresh.id)
             Toast.makeText(this, "All browsing data wiped", Toast.LENGTH_SHORT).show()
         }
+    }
+
+    // ==================== JS Ad/Popup Shield Bridge ====================
+
+    private inner class WebAdShieldBridge(private val tabId: String) {
+        @JavascriptInterface
+        fun isShieldEnabled(): Boolean {
+            val host = tabCurrentHosts[tabId].orEmpty()
+            return siteSettings.isAdBlockEnabledFor(host)
+        }
+
+        @JavascriptInterface
+        fun isPopupBlockEnabled(): Boolean {
+            val host = tabCurrentHosts[tabId].orEmpty()
+            return siteSettings.isAdBlockEnabledFor(host) && siteSettings.popupBlockEnabled
+        }
+
+        @JavascriptInterface
+        fun shouldBlockUrl(url: String?): Boolean {
+            if (url.isNullOrBlank()) return false
+            val host = tabCurrentHosts[tabId].orEmpty()
+            if (!siteSettings.isAdBlockEnabledFor(host)) return false
+            return AdBlocker.shouldBlockUrlString(url, host)
+        }
+
+        @JavascriptInterface
+        fun onPopupOrAdBlocked() {
+            tabBlockedCounts.getOrPut(tabId) { AtomicInteger(0) }.incrementAndGet()
+        }
+    }
+
+    private fun isRecentlyUserTyped(host: String): Boolean {
+        val ts = userTypedHosts[host.lowercase().removePrefix("www.")] ?: return false
+        return (System.currentTimeMillis() - ts) < 15_000L
     }
 
     // ==================== Find in Page ====================
@@ -621,9 +844,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun injectMediaBridge(view: WebView?) {
+    private fun injectPageBridges(view: WebView?) {
         if (view?.settings?.javaScriptEnabled == true) {
             view.evaluateJavascript(MediaBridgeJs.SCRIPT, null)
+            view.evaluateJavascript(AdShieldJs.SCRIPT, null)
         }
     }
 
@@ -721,14 +945,12 @@ class MainActivity : AppCompatActivity() {
 
             CookieManager.getInstance().setAcceptThirdPartyCookies(this, !isIncognito)
             addJavascriptInterface(WebMediaBridge(tabId), "NexusMediaBridge")
+            addJavascriptInterface(WebAdShieldBridge(tabId), "NexusAdShield")
 
             if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
                 runCatching {
-                    WebViewCompat.addDocumentStartJavaScript(
-                        this,
-                        MediaBridgeJs.SCRIPT,
-                        setOf("*")
-                    )
+                    WebViewCompat.addDocumentStartJavaScript(this, MediaBridgeJs.SCRIPT, setOf("*"))
+                    WebViewCompat.addDocumentStartJavaScript(this, AdShieldJs.SCRIPT, setOf("*"))
                 }
             }
 
@@ -748,6 +970,8 @@ class MainActivity : AppCompatActivity() {
                 builtInZoomControls = true
                 displayZoomControls = false
                 mediaPlaybackRequiresUserGesture = false
+                javaScriptCanOpenWindowsAutomatically = false
+                setSupportMultipleWindows(true)
                 mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
                 cacheMode = if (isIncognito) WebSettings.LOAD_NO_CACHE else WebSettings.LOAD_DEFAULT
             }
@@ -782,36 +1006,44 @@ class MainActivity : AppCompatActivity() {
                     }
 
                     val rawUrl = uri.toString()
-                    val host = uri.host?.lowercase()?.removePrefix("www.").orEmpty()
+                    val targetHost = uri.host?.lowercase()?.removePrefix("www.").orEmpty()
+                    val currentHost = tabCurrentHosts[tabId].orEmpty()
 
-                    // Apply per-site JS & Desktop rules before navigating to a new host
-                    if (host.isNotEmpty() && view != null) {
-                        tabCurrentHosts[tabId] = host
-                        applySiteSettingsToWebView(view, host)
-                    }
-
-                    // HTTPS-Only auto-upgrade (skip local LAN/router IPs & downgraded hosts)
-                    if (scheme == "http" &&
-                        siteSettings.httpsOnlyEnabled &&
-                        !AdBlocker.isLocalHost(uri.host) &&
-                        !httpsBypassHosts.contains(host)
+                    // Block pop-under / betting / ad main-frame redirects (e.g. 1xlite-3074.pro)
+                    if (siteSettings.isAdBlockEnabledFor(currentHost) &&
+                        siteSettings.popupBlockEnabled &&
+                        !isRecentlyUserTyped(targetHost) &&
+                        AdBlocker.shouldBlockNavigation(uri, currentHost)
                     ) {
-                        val currentUrl = view?.url.orEmpty()
-                        val currentHost = runCatching {
-                            Uri.parse(currentUrl).host?.lowercase()?.removePrefix("www.")
-                        }.getOrNull()
-                        if (currentUrl.startsWith("https://") && currentHost == host) {
-                            // Server explicitly redirected HTTPS -> HTTP; allow to avoid loop
-                            httpsBypassHosts.add(host)
-                            return false
-                        }
-                        val upgraded = "https://" + rawUrl.removePrefix("http://")
-                        val cleaned = AdBlocker.cleanTrackingUrl(upgraded)
-                        view?.loadUrl(cleaned)
+                        tabBlockedCounts.getOrPut(tabId) { AtomicInteger(0) }.incrementAndGet()
                         return true
                     }
 
-                    // Strip URL tracking parameters on main-frame navigation
+                    // Apply per-site JS & Desktop rules before navigating
+                    if (targetHost.isNotEmpty() && view != null) {
+                        tabCurrentHosts[tabId] = targetHost
+                        applySiteSettingsToWebView(view, targetHost)
+                    }
+
+                    // HTTPS-Only auto-upgrade
+                    if (scheme == "http" &&
+                        siteSettings.httpsOnlyEnabled &&
+                        !AdBlocker.isLocalHost(uri.host) &&
+                        !httpsBypassHosts.contains(targetHost)
+                    ) {
+                        val currentUrl = view?.url.orEmpty()
+                        val curUrlHost = runCatching {
+                            Uri.parse(currentUrl).host?.lowercase()?.removePrefix("www.")
+                        }.getOrNull()
+                        if (currentUrl.startsWith("https://") && curUrlHost == targetHost) {
+                            httpsBypassHosts.add(targetHost)
+                            return false
+                        }
+                        val upgraded = "https://" + rawUrl.removePrefix("http://")
+                        view?.loadUrl(AdBlocker.cleanTrackingUrl(upgraded))
+                        return true
+                    }
+
                     val cleaned = AdBlocker.cleanTrackingUrl(rawUrl)
                     if (cleaned != rawUrl) {
                         view?.loadUrl(cleaned)
@@ -857,11 +1089,11 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onPageCommitVisible(view: WebView?, url: String?) {
                     super.onPageCommitVisible(view, url)
-                    injectMediaBridge(view)
+                    injectPageBridges(view)
                 }
 
                 override fun onPageFinished(view: WebView?, url: String?) {
-                    injectMediaBridge(view)
+                    injectPageBridges(view)
                     if (!url.isNullOrBlank()) {
                         tabCurrentHosts[tabId] = extractMainDomain(url)
                         updateTabMeta(tabId, title = view?.title, url = url)
@@ -907,8 +1139,44 @@ class MainActivity : AppCompatActivity() {
             }
 
             webChromeClient = object : WebChromeClient() {
+                override fun onCreateWindow(
+                    view: WebView?,
+                    isDialog: Boolean,
+                    isUserGesture: Boolean,
+                    resultMsg: Message?
+                ): Boolean {
+                    val pageHost = tabCurrentHosts[tabId].orEmpty()
+                    val shieldOn = siteSettings.isAdBlockEnabledFor(pageHost) &&
+                        siteSettings.popupBlockEnabled
+
+                    val hit = view?.hitTestResult
+                    val targetUrl = hit?.extra?.trim().orEmpty()
+                    val isRealAnchor = hit?.type == WebView.HitTestResult.SRC_ANCHOR_TYPE ||
+                        hit?.type == WebView.HitTestResult.SRC_IMAGE_ANCHOR_TYPE
+
+                    if (shieldOn) {
+                        // Kill script popups, non-anchor pop-unders, and blocked ad links
+                        if (!isUserGesture || !isRealAnchor || targetUrl.isEmpty()) {
+                            tabBlockedCounts.getOrPut(tabId) { AtomicInteger(0) }.incrementAndGet()
+                            return false
+                        }
+                        val targetUri = runCatching { Uri.parse(targetUrl) }.getOrNull()
+                        if (AdBlocker.shouldBlockNavigation(targetUri, pageHost)) {
+                            tabBlockedCounts.getOrPut(tabId) { AtomicInteger(0) }.incrementAndGet()
+                            return false
+                        }
+                    }
+
+                    // Legitimate target="_blank" link -> open safely in a new tab
+                    if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
+                        val cleanUrl = AdBlocker.cleanTrackingUrl(targetUrl)
+                        openNewTab(incognito = isIncognito, url = cleanUrl)
+                    }
+                    return false
+                }
+
                 override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                    if (newProgress >= 25) injectMediaBridge(view)
+                    if (newProgress >= 25) injectPageBridges(view)
                     if (tabId == activeTabId) {
                         binding.progressBar.progress = newProgress
                         binding.progressBar.isVisible = newProgress in 1..99
@@ -1030,8 +1298,12 @@ class MainActivity : AppCompatActivity() {
                 right = systemBars.right,
                 bottom = bottomInset
             )
-            binding.browserMenuCard.updatePadding(
-                bottom = systemBars.bottom + (16 * resources.displayMetrics.density).toInt()
+            binding.browserMenuCard.updatePadding(bottom = systemBars.bottom)
+            binding.blocklistRoot.updatePadding(
+                left = systemBars.left,
+                top = systemBars.top,
+                right = systemBars.right,
+                bottom = bottomInset
             )
             binding.searchOverlayRoot.updatePadding(
                 left = systemBars.left,
@@ -1055,6 +1327,7 @@ class MainActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 when {
                     fullscreenView != null -> exitFullscreenVideo()
+                    binding.blocklistScreen.isVisible -> setBlocklistScreenVisible(false)
                     binding.browserMenuScrim.isVisible -> setBrowserMenuVisible(false)
                     binding.findInPageBar.isVisible -> setFindInPageVisible(false)
                     binding.enginePickerScrim.isVisible -> binding.enginePickerScrim.isVisible = false
@@ -1081,6 +1354,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateBackCallbackState() {
         backCallback.isEnabled = fullscreenView != null ||
+            binding.blocklistScreen.isVisible ||
             binding.browserMenuScrim.isVisible ||
             binding.findInPageBar.isVisible ||
             binding.searchOverlayScreen.isVisible ||
@@ -1116,9 +1390,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun setupSearchOverlay() {
         suggestionAdapter = SearchSuggestionAdapter(
-            onSelect = { item ->
-                submitSearchOrUrl(item.query)
-            },
+            onSelect = { item -> submitSearchOrUrl(item.query) },
             onInsert = { item ->
                 binding.etSearchOverlay.setText(item.query)
                 binding.etSearchOverlay.setSelection(item.query.length)
@@ -1351,6 +1623,7 @@ class MainActivity : AppCompatActivity() {
 
         val targetUrl = AdBlocker.cleanTrackingUrl(rawTarget)
         val targetHost = extractMainDomain(targetUrl)
+        userTypedHosts[targetHost.lowercase()] = System.currentTimeMillis()
 
         setSearchOverlayVisible(false)
         activeWebView()?.let { wv ->
