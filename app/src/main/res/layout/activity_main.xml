@@ -14,10 +14,25 @@
         android:orientation="vertical">
 
         <FrameLayout
-            android:id="@+id/webContainer"
             android:layout_width="match_parent"
             android:layout_height="0dp"
-            android:layout_weight="1" />
+            android:layout_weight="1">
+
+            <FrameLayout
+                android:id="@+id/webContainer"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent" />
+
+            <View
+                android:id="@+id/nightFilterOverlay"
+                android:layout_width="match_parent"
+                android:layout_height="match_parent"
+                android:alpha="0"
+                android:background="#000000"
+                android:clickable="false"
+                android:focusable="false"
+                android:visibility="gone" />
+        </FrameLayout>
 
         <!-- Glass Find-in-Page Floating Bar -->
         <LinearLayout
@@ -1268,6 +1283,13 @@
             </LinearLayout>
         </FrameLayout>
     </FrameLayout>
+
+    <!-- Dynamic Feature Screen Host (Bookmarks, History, Downloads, Settings) -->
+    <FrameLayout
+        android:id="@+id/featureOverlayHost"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:visibility="gone" />
 
     <!-- Immersive Fullscreen HTML5 Video Container -->
     <FrameLayout
