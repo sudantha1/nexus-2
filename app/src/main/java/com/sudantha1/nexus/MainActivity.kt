@@ -57,8 +57,10 @@ import androidx.recyclerview.widget.ItemTouchHelper
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
 import androidx.viewpager2.widget.ViewPager2
+import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import com.sudantha1.nexus.data.AppDataManager
 import com.sudantha1.nexus.data.BrowserStorage
 import com.sudantha1.nexus.data.EngineIconLoader
 import com.sudantha1.nexus.data.SiteIconFetcher
@@ -71,15 +73,21 @@ import com.sudantha1.nexus.media.MediaController
 import com.sudantha1.nexus.media.MediaPlaybackService
 import com.sudantha1.nexus.media.MediaState
 import com.sudantha1.nexus.model.BrowserTab
+import com.sudantha1.nexus.model.ClearDataSelection
+import com.sudantha1.nexus.model.OrientationMode
 import com.sudantha1.nexus.model.SearchEngine
 import com.sudantha1.nexus.model.SearchSuggestion
 import com.sudantha1.nexus.model.TabGroup
 import com.sudantha1.nexus.model.TabSection
+import com.sudantha1.nexus.model.UrlDisplayMode
 import com.sudantha1.nexus.privacy.AdBlocker
 import com.sudantha1.nexus.privacy.AdShieldJs
 import com.sudantha1.nexus.privacy.SiteSettingsManager
 import com.sudantha1.nexus.ui.BlocklistAdapter
 import com.sudantha1.nexus.ui.BlocklistRowItem
+import com.sudantha1.nexus.ui.DownloadsOverlayController
+import com.sudantha1.nexus.ui.GeneralSettingsController
+import com.sudantha1.nexus.ui.LibraryOverlayController
 import com.sudantha1.nexus.ui.MenuIcons
 import com.sudantha1.nexus.ui.MenuOptionId
 import com.sudantha1.nexus.ui.MenuOptionItem
@@ -101,9 +109,14 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var storage: BrowserStorage
+    private lateinit var appData: AppDataManager
     private lateinit var siteSettings: SiteSettingsManager
     private lateinit var engineIconLoader: EngineIconLoader
     private lateinit var siteIconFetcher: SiteIconFetcher
+    private lateinit var libraryController: LibraryOverlayController
+    private lateinit var downloadsController: DownloadsOverlayController
+    private lateinit var settingsController: GeneralSettingsController
+
     private lateinit var tabAdapter: TabAdapter
     private lateinit var groupAdapter: TabGroupAdapter
     private lateinit var suggestionAdapter: SearchSuggestionAdapter
@@ -184,7 +197,6 @@ class MainActivity : AppCompatActivity() {
         private const val MAX_RECENT_TABS = 25
         private const val MAX_LIVE_WEBVIEWS = 12
         private const val REDIRECT_ALLOW_WINDOW_MS = 15_000L
-        private const val MENU_PAGE_COUNT = 4
         private const val DESKTOP_USER_AGENT =
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 
@@ -204,6 +216,7 @@ class MainActivity : AppCompatActivity() {
         setContentView(binding.root)
 
         storage = BrowserStorage(this)
+        appData = AppDataManager(this)
         siteSettings = SiteSettingsManager(this)
         engineIconLoader = EngineIconLoader(this)
         siteIconFetcher = SiteIconFetcher()
@@ -221,6 +234,7 @@ class MainActivity : AppCompatActivity() {
 
         CookieManager.getInstance().setAcceptCookie(true)
 
+        setupFeatureControllers()
         enableHighRefreshRate()
         setupEdgeToEdgeInsets()
         setupPredictiveBack()
@@ -232,6 +246,7 @@ class MainActivity : AppCompatActivity() {
         setupTabManager()
         setupBottomBarControls()
 
+        applyGlobalAppearanceAndSettings()
         preloadSearchEngineIcons()
         restoreOrCreateInitialTabs()
         handleNotificationTabIntent(intent)
@@ -246,6 +261,7 @@ class MainActivity : AppCompatActivity() {
     private fun handleNotificationTabIntent(intent: Intent?) {
         val targetTabId = intent?.getStringExtra(MediaPlaybackService.EXTRA_TAB_ID) ?: return
         if (tabs.any { it.id == targetTabId }) {
+            closeAllFeatureOverlays()
             setBlocklistScreenVisible(false)
             setBrowserMenuVisible(false)
             setSearchOverlayVisible(false)
@@ -266,6 +282,130 @@ class MainActivity : AppCompatActivity() {
         persistState()
     }
 
+    // ==================== Feature Screen Controllers ====================
+
+    private fun setupFeatureControllers() {
+        libraryController = LibraryOverlayController(
+            context = this,
+            hostContainer = binding.featureOverlayHost,
+            dataManager = appData,
+            onOpenUrl = { url ->
+                val targetHost = extractMainDomain(url)
+                markHostAllowed(targetHost)
+                activeWebView()?.loadUrl(url)
+            },
+            onClosed = { updateBackCallbackState() }
+        )
+
+        downloadsController = DownloadsOverlayController(
+            context = this,
+            hostContainer = binding.featureOverlayHost,
+            dataManager = appData,
+            onClosed = { updateBackCallbackState() }
+        )
+
+        settingsController = GeneralSettingsController(
+            context = this,
+            hostContainer = binding.featureOverlayHost,
+            dataManager = appData,
+            getCurrentSearchEngine = { defaultSearchEngine },
+            onSearchEngineChanged = { engine ->
+                defaultSearchEngine = engine
+                storage.saveDefaultEngine(engine)
+                updateSearchEngineUi()
+            },
+            onOpenAdBlocking = { setBlocklistScreenVisible(true) },
+            onClearDataRequested = { sel -> executeClearData(sel, showToast = true) },
+            onSettingsApplied = {
+                applyGlobalAppearanceAndSettings()
+                refreshBrowserMenuItems()
+            },
+            onClosed = { updateBackCallbackState() }
+        )
+    }
+
+    private fun closeAllFeatureOverlays() {
+        if (libraryController.isVisible) libraryController.close()
+        if (downloadsController.isVisible) downloadsController.close()
+        if (settingsController.isVisible) settingsController.close()
+    }
+
+    private fun effectiveHomeUrl(): String {
+        val custom = appData.getCustomHomepage()
+        return if (custom.startsWith("http://") || custom.startsWith("https://")) {
+            custom
+        } else {
+            defaultSearchEngine.homeUrl
+        }
+    }
+
+    private fun applyGlobalAppearanceAndSettings() {
+        // 1. Night Filter dimming overlay
+        val alphaPercent = appData.getNightFilterAlpha()
+        binding.nightFilterOverlay.isVisible = alphaPercent > 0
+        binding.nightFilterOverlay.alpha = alphaPercent / 100f
+
+        // 2. Orientation preference
+        if (fullscreenView == null) {
+            requestedOrientation = when (appData.getOrientationMode()) {
+                OrientationMode.SYSTEM -> ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+                OrientationMode.AUTO -> ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+                OrientationMode.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                OrientationMode.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            }
+        }
+
+        // 3. Apply User-Agent & Force Dark to all live WebViews
+        liveWebViews.forEach { (tabId, wv) ->
+            val host = tabCurrentHosts[tabId].orEmpty()
+            applySiteSettingsToWebView(wv, host)
+        }
+
+        // 4. Refresh URL bar display mode (Domain / Title / Full URL)
+        updateUrlBarDisplay()
+    }
+
+    private fun updateUrlBarDisplay() {
+        val activeTab = tabs.firstOrNull { it.id == activeTabId }
+        val url = activeWebView()?.url?.takeIf { it.isNotBlank() }
+            ?: activeTab?.url
+            ?: effectiveHomeUrl()
+        val title = activeWebView()?.title?.takeIf { it.isNotBlank() }
+            ?: activeTab?.title
+            ?: extractMainDomain(url)
+
+        binding.tvUrlDomain.text = when (appData.getUrlDisplayMode()) {
+            UrlDisplayMode.DOMAIN -> extractMainDomain(url)
+            UrlDisplayMode.TITLE -> title
+            UrlDisplayMode.FULL_URL -> url
+        }
+    }
+
+    private fun executeClearData(sel: ClearDataSelection, showToast: Boolean) {
+        if (sel.cache || sel.appCache) {
+            liveWebViews.values.forEach { it.clearCache(true) }
+        }
+        if (sel.formData) {
+            liveWebViews.values.forEach { it.clearFormData() }
+        }
+        if (sel.history) {
+            liveWebViews.values.forEach { it.clearHistory() }
+            appData.clearHistorySince(0L)
+            searchHistory.clear()
+            storage.saveSearchHistory(emptyList())
+        }
+        if (sel.webStorage) {
+            WebStorage.getInstance().deleteAllData()
+        }
+        if (sel.cookies) {
+            CookieManager.getInstance().removeAllCookies(null)
+            CookieManager.getInstance().flush()
+        }
+        if (showToast) {
+            Toast.makeText(this, "Selected data cleared", Toast.LENGTH_SHORT).show()
+        }
+    }
+
     // ==================== 4-Page Swipeable Glass Bottom Menu ====================
 
     private fun setupBrowserMenuSheet() {
@@ -279,7 +419,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.vpBrowserMenu.apply {
             adapter = menuPagerAdapter
-            offscreenPageLimit = MENU_PAGE_COUNT
+            offscreenPageLimit = 4
             registerOnPageChangeCallback(object : ViewPager2.OnPageChangeCallback() {
                 override fun onPageSelected(position: Int) {
                     updateMenuDots(position)
@@ -287,13 +427,18 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
-        setupMenuDots()
         refreshBrowserMenuItems()
 
         binding.browserMenuScrim.setOnClickListener { setBrowserMenuVisible(false) }
         binding.btnMenuCollapse.setOnClickListener { setBrowserMenuVisible(false) }
         binding.btnMenuPower.setOnClickListener {
             setBrowserMenuVisible(false)
+            val exitSel = appData.getClearOnExitSelection()
+            if (exitSel.cache || exitSel.formData || exitSel.history ||
+                exitSel.webStorage || exitSel.cookies || exitSel.appCache
+            ) {
+                executeClearData(exitSel, showToast = false)
+            }
             CookieManager.getInstance().flush()
             persistState()
             MediaPlaybackService.stop(this)
@@ -301,14 +446,14 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun setupMenuDots() {
+    private fun setupMenuDots(count: Int) {
         binding.menuDotsContainer.removeAllViews()
         menuDotViews.clear()
         val density = resources.displayMetrics.density
         val sizePx = (5.5f * density).toInt()
         val marginPx = (4f * density).toInt()
 
-        for (i in 0 until MENU_PAGE_COUNT) {
+        for (i in 0 until count) {
             val dot = View(this).apply {
                 layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
                     setMargins(marginPx, 0, marginPx, 0)
@@ -338,9 +483,11 @@ class MainActivity : AppCompatActivity() {
         val activeIsIncognito = tabs.firstOrNull { it.id == activeTabId }?.isIncognito == true
         val desktopActive = siteSettings.isDesktopModeFor(host)
         val adBlockActive = siteSettings.isAdBlockEnabledFor(host)
+        val forceDark = appData.isForceDarkWebEnabled()
+        val hidden = appData.getHiddenMenuIds()
 
-        val page1 = listOf(
-            MenuOptionItem(MenuOptionId.DAY_MODE, "Day mode"),
+        val allItems = listOf(
+            MenuOptionItem(MenuOptionId.DAY_MODE, if (forceDark) "Day mode" else "Night mode", isActive = forceDark),
             MenuOptionItem(MenuOptionId.BOOKMARKS, "Bookmarks"),
             MenuOptionItem(MenuOptionId.HISTORY, "History"),
             MenuOptionItem(MenuOptionId.DOWNLOADS, "Downloads"),
@@ -349,10 +496,8 @@ class MainActivity : AppCompatActivity() {
             MenuOptionItem(MenuOptionId.ADD_BOOKMARK, "Add\nbookmark"),
             MenuOptionItem(MenuOptionId.DESKTOP_SITE, "Desktop site", isActive = desktopActive),
             MenuOptionItem(MenuOptionId.TOOLS, "Tools"),
-            MenuOptionItem(MenuOptionId.SETTINGS, "Settings")
-        )
+            MenuOptionItem(MenuOptionId.SETTINGS, "Settings"),
 
-        val page2 = listOf(
             MenuOptionItem(MenuOptionId.FIND_IN_PAGE, "Find in page"),
             MenuOptionItem(MenuOptionId.SAVE, "Save"),
             MenuOptionItem(MenuOptionId.SAVED_PAGES, "Saved pages"),
@@ -362,10 +507,8 @@ class MainActivity : AppCompatActivity() {
             MenuOptionItem(MenuOptionId.SHOW_IMAGES, "Show\nimages"),
             MenuOptionItem(MenuOptionId.RESOURCE_SNIFFER, "Resource\nsniffer"),
             MenuOptionItem(MenuOptionId.USER_AGENT, "User-agent"),
-            MenuOptionItem(MenuOptionId.NETWORK_LOG, "Network log")
-        )
+            MenuOptionItem(MenuOptionId.NETWORK_LOG, "Network log"),
 
-        val page3 = listOf(
             MenuOptionItem(MenuOptionId.SCAN_QR, "Scan QR\ncode"),
             MenuOptionItem(MenuOptionId.ADD_TO_HOME, "Add to home\nscreen"),
             MenuOptionItem(MenuOptionId.READ_ALOUD, "Read aloud"),
@@ -375,21 +518,60 @@ class MainActivity : AppCompatActivity() {
             MenuOptionItem(MenuOptionId.MARK_AS_AD, "Mark as ad", isDimmed = true),
             MenuOptionItem(MenuOptionId.TEXT_SIZE, "Text size"),
             MenuOptionItem(MenuOptionId.CLEAR_DATA, "Clear data"),
-            MenuOptionItem(MenuOptionId.CUSTOMIZE_MENU, "Customize\nmenu")
-        )
+            MenuOptionItem(MenuOptionId.CUSTOMIZE_MENU, "Customize\nmenu"),
 
-        val page4 = listOf(
             MenuOptionItem(MenuOptionId.SCRIPTS, "Scripts")
-        )
+        ).filterNot { it.id.name in hidden }
 
-        menuPagerAdapter.submitPages(listOf(page1, page2, page3, page4))
+        val pages = allItems.chunked(10).ifEmpty { listOf(emptyList()) }
+        setupMenuDots(pages.size)
+        menuPagerAdapter.submitPages(pages)
     }
 
     private fun handleBrowserMenuOptionClick(item: MenuOptionItem) {
         when (item.id) {
+            MenuOptionId.DAY_MODE -> {
+                val next = !appData.isForceDarkWebEnabled()
+                appData.setForceDarkWebEnabled(next)
+                setBrowserMenuVisible(false)
+                applyGlobalAppearanceAndSettings()
+                activeWebView()?.reload()
+                Toast.makeText(
+                    this,
+                    if (next) "Night mode enabled" else "Day mode enabled",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+            MenuOptionId.BOOKMARKS -> {
+                setBrowserMenuVisible(false)
+                libraryController.open(0)
+                updateBackCallbackState()
+            }
+            MenuOptionId.HISTORY -> {
+                setBrowserMenuVisible(false)
+                libraryController.open(1)
+                updateBackCallbackState()
+            }
+            MenuOptionId.SAVED_PAGES -> {
+                setBrowserMenuVisible(false)
+                libraryController.open(2)
+                updateBackCallbackState()
+            }
+            MenuOptionId.DOWNLOADS -> {
+                setBrowserMenuVisible(false)
+                downloadsController.open()
+                updateBackCallbackState()
+            }
+            MenuOptionId.ADD_BOOKMARK -> {
+                setBrowserMenuVisible(false)
+                val title = activeWebView()?.title.orEmpty()
+                val url = currentActiveUrl()
+                libraryController.showAddBookmarkDialog(title, url)
+            }
             MenuOptionId.TOOLS -> {
-                binding.vpBrowserMenu.setCurrentItem(1, true)
-                return
+                if (menuPagerAdapter.itemCount > 1) {
+                    binding.vpBrowserMenu.setCurrentItem(1, true)
+                }
             }
             MenuOptionId.INCOGNITO_MODE -> {
                 setBrowserMenuVisible(false)
@@ -423,19 +605,39 @@ class MainActivity : AppCompatActivity() {
                 setBrowserMenuVisible(false)
                 setFindInPageVisible(true)
             }
-            MenuOptionId.AD_BLOCKING,
             MenuOptionId.SETTINGS -> {
+                setBrowserMenuVisible(false)
+                settingsController.open()
+                updateBackCallbackState()
+            }
+            MenuOptionId.USER_AGENT -> {
+                setBrowserMenuVisible(false)
+                settingsController.openUserAgentDirect()
+                updateBackCallbackState()
+            }
+            MenuOptionId.ORIENTATION -> {
+                setBrowserMenuVisible(false)
+                settingsController.showOrientationDialog()
+            }
+            MenuOptionId.CUSTOMIZE_MENU -> {
+                setBrowserMenuVisible(false)
+                settingsController.openCustomizeMenuDirect()
+                updateBackCallbackState()
+            }
+            MenuOptionId.AD_BLOCKING -> {
                 setBrowserMenuVisible(false)
                 setBlocklistScreenVisible(true)
             }
             MenuOptionId.CLEAR_DATA -> {
                 setBrowserMenuVisible(false)
-                showPanicWipeDialog()
+                settingsController.showClearDataDialog("Clear data", ClearDataSelection()) { sel ->
+                    executeClearData(sel, showToast = true)
+                }
             }
             else -> {
                 setBrowserMenuVisible(false)
                 val cleanName = item.label.replace("\n", " ")
-                Toast.makeText(this, "$cleanName — coming in next step", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "$cleanName — next video step", Toast.LENGTH_SHORT).show()
             }
         }
     }
@@ -579,26 +781,19 @@ class MainActivity : AppCompatActivity() {
 
         val first = segments[0]
         return when {
-            first.startsWith("+") && first.length > 1 -> {
+            first.startsWith("+") && first.length > 1 ->
                 Uri.parse("tg://join?invite=${Uri.encode(first.substring(1))}")
-            }
-            first.equals("joinchat", ignoreCase = true) && segments.size >= 2 -> {
+            first.equals("joinchat", ignoreCase = true) && segments.size >= 2 ->
                 Uri.parse("tg://join?invite=${Uri.encode(segments[1])}")
-            }
-            first.equals("addstickers", ignoreCase = true) && segments.size >= 2 -> {
+            first.equals("addstickers", ignoreCase = true) && segments.size >= 2 ->
                 Uri.parse("tg://addstickers?set=${Uri.encode(segments[1])}")
-            }
-            first.equals("addemoji", ignoreCase = true) && segments.size >= 2 -> {
+            first.equals("addemoji", ignoreCase = true) && segments.size >= 2 ->
                 Uri.parse("tg://addemoji?set=${Uri.encode(segments[1])}")
-            }
             first.equals("s", ignoreCase = true) && segments.size >= 2 -> {
                 val domain = segments[1].removePrefix("@")
                 val post = segments.getOrNull(2)?.toIntOrNull()
-                if (post != null) {
-                    Uri.parse("tg://resolve?domain=${Uri.encode(domain)}&post=$post")
-                } else {
-                    Uri.parse("tg://resolve?domain=${Uri.encode(domain)}")
-                }
+                if (post != null) Uri.parse("tg://resolve?domain=${Uri.encode(domain)}&post=$post")
+                else Uri.parse("tg://resolve?domain=${Uri.encode(domain)}")
             }
             first.equals("c", ignoreCase = true) ||
                 first.equals("iv", ignoreCase = true) ||
@@ -624,10 +819,9 @@ class MainActivity : AppCompatActivity() {
         val tgUri = buildTelegramDeepLink(rawUrl)
         if (tgUri != null) {
             val launched = runCatching {
-                val intent = Intent(Intent.ACTION_VIEW, tgUri).apply {
+                startActivity(Intent(Intent.ACTION_VIEW, tgUri).apply {
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                }
-                startActivity(intent)
+                })
                 true
             }.getOrDefault(false)
             if (launched) return true
@@ -635,11 +829,10 @@ class MainActivity : AppCompatActivity() {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             val launched = runCatching {
-                val intent = Intent(Intent.ACTION_VIEW, uri).apply {
+                startActivity(Intent(Intent.ACTION_VIEW, uri).apply {
                     addCategory(Intent.CATEGORY_BROWSABLE)
                     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_REQUIRE_NON_BROWSER)
-                }
-                startActivity(intent)
+                })
                 true
             }.getOrDefault(false)
             if (launched) return true
@@ -661,12 +854,7 @@ class MainActivity : AppCompatActivity() {
                 }
             }.getOrNull() ?: return false
 
-            val launched = runCatching {
-                startActivity(parsedIntent)
-                true
-            }.getOrDefault(false)
-
-            if (launched) return true
+            if (runCatching { startActivity(parsedIntent); true }.getOrDefault(false)) return true
 
             val fallbackUrl = parsedIntent.getStringExtra("browser_fallback_url")
             if (!fallbackUrl.isNullOrBlank()) {
@@ -677,11 +865,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         return runCatching {
-            val intent = Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
+            startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(trimmed)).apply {
                 addCategory(Intent.CATEGORY_BROWSABLE)
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            startActivity(intent)
+            })
             true
         }.getOrDefault(false)
     }
@@ -720,9 +907,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
-        dialogBinding.btnRedirectCancel.setOnClickListener {
-            dialog.dismiss()
-        }
+        dialogBinding.btnRedirectCancel.setOnClickListener { dialog.dismiss() }
 
         dialogBinding.btnRedirectAllow.setOnClickListener {
             dialog.dismiss()
@@ -743,9 +928,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         dialog.setOnDismissListener {
-            if (activeRedirectDialog === dialog) {
-                activeRedirectDialog = null
-            }
+            if (activeRedirectDialog === dialog) activeRedirectDialog = null
         }
         dialog.show()
     }
@@ -827,9 +1010,7 @@ class MainActivity : AppCompatActivity() {
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                if (isRealUrl(url)) {
-                    cleanupAndDispatch(url)
-                }
+                if (isRealUrl(url)) cleanupAndDispatch(url)
             }
         }
 
@@ -881,7 +1062,7 @@ class MainActivity : AppCompatActivity() {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.show(WindowInsetsCompat.Type.systemBars())
 
-        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        applyGlobalAppearanceAndSettings()
         runCatching { cb?.onCustomViewHidden() }
         updateBackCallbackState()
     }
@@ -925,10 +1106,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.btnCloseBlocklist.setOnClickListener { setBlocklistScreenVisible(false) }
-
-        binding.btnUpdateBlocklists.setOnClickListener {
-            triggerBlocklistSync()
-        }
+        binding.btnUpdateBlocklists.setOnClickListener { triggerBlocklistSync() }
 
         binding.switchSettingsAskRedirect.setOnCheckedChangeListener { _, isChecked ->
             if (isBindingMenuSwitches) return@setOnCheckedChangeListener
@@ -1035,7 +1213,15 @@ class MainActivity : AppCompatActivity() {
     private fun applySiteSettingsToWebView(wv: WebView, host: String) {
         val jsEnabled = siteSettings.isJavaScriptEnabledFor(host)
         val desktop = siteSettings.isDesktopModeFor(host)
-        val targetUa = if (desktop) DESKTOP_USER_AGENT else mobileUserAgent
+        val customUa = appData.getCustomUserAgent()
+        val presetUa = appData.getUserAgentPreset().uaString
+
+        val targetUa = when {
+            desktop -> DESKTOP_USER_AGENT
+            customUa.isNotBlank() -> customUa
+            presetUa != null -> presetUa
+            else -> mobileUserAgent
+        }
 
         if (wv.settings.javaScriptEnabled != jsEnabled) {
             wv.settings.javaScriptEnabled = jsEnabled
@@ -1045,45 +1231,13 @@ class MainActivity : AppCompatActivity() {
             wv.settings.useWideViewPort = true
             wv.settings.loadWithOverviewMode = true
         }
-    }
-
-    private fun showPanicWipeDialog() {
-        showGlassConfirmDialog(
-            title = "Clear browsing data?",
-            message = "This will close all tabs, stop media, and erase cookies, cache, storage, and search history."
-        ) {
-            MediaPlaybackService.stop(this)
-            liveWebViews.values.forEach { wv ->
-                wv.clearCache(true)
-                wv.clearHistory()
-                wv.clearFormData()
-                binding.webContainer.removeView(wv)
-                wv.destroy()
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+            runCatching {
+                WebSettingsCompat.setAlgorithmicDarkeningAllowed(
+                    wv.settings,
+                    appData.isForceDarkWebEnabled()
+                )
             }
-            liveWebViews.clear()
-            hibernatedStates.clear()
-            tabCurrentHosts.clear()
-            tabBlockedCounts.clear()
-            tabBackParent.clear()
-            tabForwardChild.clear()
-            tabFavicons.clear()
-            tabs.clear()
-            recentClosedTabs.clear()
-            searchHistory.clear()
-
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-            WebStorage.getInstance().deleteAllData()
-            storage.saveSearchHistory(emptyList())
-
-            val fresh = BrowserTab(
-                title = defaultSearchEngine.displayName,
-                url = defaultSearchEngine.homeUrl,
-                isActive = true
-            )
-            tabs.add(fresh)
-            activateTab(fresh.id)
-            Toast.makeText(this, "All browsing data cleared", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -1091,9 +1245,7 @@ class MainActivity : AppCompatActivity() {
 
     private inner class WebPopupGuardBridge(private val tabId: String) {
         @JavascriptInterface
-        fun isPopupBlockEnabled(): Boolean {
-            return siteSettings.popupBlockEnabled
-        }
+        fun isPopupBlockEnabled(): Boolean = siteSettings.popupBlockEnabled
 
         @JavascriptInterface
         fun onPopupBlocked() {
@@ -1299,14 +1451,19 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun restoreOrCreateInitialTabs() {
-        val (savedTabs, savedActiveId) = storage.loadTabs()
+        val (savedTabs, savedActiveId) = if (appData.isRestoreTabsEnabled()) {
+            storage.loadTabs()
+        } else {
+            Pair(emptyList(), "")
+        }
+
         if (savedTabs.isNotEmpty()) {
             tabs.addAll(savedTabs)
             activeTabId = savedTabs.firstOrNull { it.id == savedActiveId }?.id ?: savedTabs.last().id
         } else {
             val home = BrowserTab(
                 title = defaultSearchEngine.displayName,
-                url = defaultSearchEngine.homeUrl,
+                url = effectiveHomeUrl(),
                 isActive = true
             )
             tabs.add(home)
@@ -1324,7 +1481,7 @@ class MainActivity : AppCompatActivity() {
     private fun currentActiveUrl(): String {
         return activeWebView()?.url?.takeIf { it.isNotBlank() }
             ?: tabs.firstOrNull { it.id == activeTabId }?.url
-            ?: defaultSearchEngine.homeUrl
+            ?: effectiveHomeUrl()
     }
 
     private fun currentActiveHost(): String = extractMainDomain(currentActiveUrl())
@@ -1389,6 +1546,16 @@ class MainActivity : AppCompatActivity() {
                     WebViewCompat.addDocumentStartJavaScript(this, MediaBridgeJs.SCRIPT, setOf("*"))
                     WebViewCompat.addDocumentStartJavaScript(this, AdShieldJs.SCRIPT, setOf("*"))
                 }
+            }
+
+            setDownloadListener { url, userAgent, contentDisposition, mimetype, contentLength ->
+                downloadsController.enqueueDownload(
+                    url = url,
+                    userAgent = userAgent,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimetype,
+                    contentLength = contentLength
+                )
             }
 
             setFindListener { activeMatchOrdinal, numberOfMatches, _ ->
@@ -1464,9 +1631,7 @@ class MainActivity : AppCompatActivity() {
                         return true
                     }
 
-                    if (tryOpenTelegramApp(rawUrl)) {
-                        return true
-                    }
+                    if (tryOpenTelegramApp(rawUrl)) return true
 
                     tabForwardChild.remove(tabId)
 
@@ -1512,9 +1677,7 @@ class MainActivity : AppCompatActivity() {
                         updateTabMeta(tabId, url = url)
                     }
                     if (tabId == activeTabId) {
-                        if (!url.isNullOrBlank()) {
-                            binding.tvUrlDomain.text = extractMainDomain(url)
-                        }
+                        updateUrlBarDisplay()
                         updateNavButtons()
                     }
                 }
@@ -1525,11 +1688,7 @@ class MainActivity : AppCompatActivity() {
                     error: SslError?
                 ) {
                     runOnUiThread {
-                        if (!isDestroyed) {
-                            showSslErrorDialog(handler, error)
-                        } else {
-                            handler?.cancel()
-                        }
+                        if (!isDestroyed) showSslErrorDialog(handler, error) else handler?.cancel()
                     }
                 }
 
@@ -1547,9 +1706,7 @@ class MainActivity : AppCompatActivity() {
                         isPageLoading = true
                         binding.progressBar.isVisible = true
                         binding.btnReload.setImageResource(R.drawable.ic_close)
-                        if (!url.isNullOrBlank()) {
-                            binding.tvUrlDomain.text = extractMainDomain(url)
-                        }
+                        updateUrlBarDisplay()
                         updateNavButtons()
                     }
                 }
@@ -1564,19 +1721,17 @@ class MainActivity : AppCompatActivity() {
                     if (!url.isNullOrBlank()) {
                         tabCurrentHosts[tabId] = extractMainDomain(url)
                         updateTabMeta(tabId, title = view?.title, url = url)
-                    }
-                    if (!isIncognito) {
-                        CookieManager.getInstance().flush()
-                        persistState()
+                        if (!isIncognito) {
+                            appData.recordHistory(view?.title.orEmpty(), url)
+                            CookieManager.getInstance().flush()
+                            persistState()
+                        }
                     }
                     if (tabId == activeTabId) {
                         isPageLoading = false
                         binding.progressBar.isVisible = false
                         binding.btnReload.setImageResource(R.drawable.ic_refresh)
-                        val finalUrl = url ?: view?.url
-                        if (!finalUrl.isNullOrBlank()) {
-                            binding.tvUrlDomain.text = extractMainDomain(finalUrl)
-                        }
+                        updateUrlBarDisplay()
                         updateNavButtons()
                     }
                 }
@@ -1588,8 +1743,7 @@ class MainActivity : AppCompatActivity() {
                     if (tabId == MediaController.activeMediaTabId) {
                         MediaPlaybackService.stop(this@MainActivity)
                     }
-                    val currentUrl = tabs.firstOrNull { it.id == tabId }?.url
-                        ?: defaultSearchEngine.homeUrl
+                    val currentUrl = tabs.firstOrNull { it.id == tabId }?.url ?: effectiveHomeUrl()
                     liveWebViews.remove(tabId)
                     runCatching {
                         binding.webContainer.removeView(view)
@@ -1617,9 +1771,7 @@ class MainActivity : AppCompatActivity() {
                         return false
                     }
 
-                    if (capturePopupUrlAndHandle(resultMsg, tabId, isIncognito)) {
-                        return true
-                    }
+                    if (capturePopupUrlAndHandle(resultMsg, tabId, isIncognito)) return true
 
                     val hit = view?.hitTestResult
                     val hitUrl = hit?.extra?.trim().orEmpty()
@@ -1642,6 +1794,7 @@ class MainActivity : AppCompatActivity() {
                 override fun onReceivedTitle(view: WebView?, title: String?) {
                     if (!title.isNullOrBlank()) {
                         updateTabMeta(tabId, title = title)
+                        if (tabId == activeTabId) updateUrlBarDisplay()
                         if (tabId == MediaController.activeMediaTabId) {
                             view?.evaluateJavascript(
                                 "window.__nexusMediaSync && window.__nexusMediaSync(true);",
@@ -1693,9 +1846,8 @@ class MainActivity : AppCompatActivity() {
         wv.onResume()
 
         val displayUrl = wv.url?.takeIf { it.isNotBlank() } ?: target.url
-        val host = extractMainDomain(displayUrl)
-        tabCurrentHosts[tabId] = host
-        binding.tvUrlDomain.text = host
+        tabCurrentHosts[tabId] = extractMainDomain(displayUrl)
+        updateUrlBarDisplay()
 
         isPageLoading = wv.progress in 1..99
         binding.progressBar.isVisible = isPageLoading
@@ -1714,11 +1866,7 @@ class MainActivity : AppCompatActivity() {
         if (cleaned.isEmpty()) return defaultSearchEngine.domain
         return runCatching {
             val host = Uri.parse(cleaned).host
-            if (!host.isNullOrBlank()) {
-                host.removePrefix("www.")
-            } else {
-                cleaned
-            }
+            if (!host.isNullOrBlank()) host.removePrefix("www.") else cleaned
         }.getOrDefault(cleaned)
     }
 
@@ -1755,6 +1903,12 @@ class MainActivity : AppCompatActivity() {
                 bottom = bottomInset
             )
             binding.browserMenuCard.updatePadding(bottom = systemBars.bottom)
+            binding.featureOverlayHost.updatePadding(
+                left = systemBars.left,
+                top = systemBars.top,
+                right = systemBars.right,
+                bottom = bottomInset
+            )
             binding.blocklistRoot.updatePadding(
                 left = systemBars.left,
                 top = systemBars.top,
@@ -1783,6 +1937,9 @@ class MainActivity : AppCompatActivity() {
             override fun handleOnBackPressed() {
                 when {
                     fullscreenView != null -> exitFullscreenVideo()
+                    libraryController.isVisible -> libraryController.handleBack()
+                    downloadsController.isVisible -> downloadsController.handleBack()
+                    settingsController.isVisible -> settingsController.handleBack()
                     binding.blocklistScreen.isVisible -> setBlocklistScreenVisible(false)
                     binding.browserMenuScrim.isVisible -> setBrowserMenuVisible(false)
                     binding.findInPageBar.isVisible -> setFindInPageVisible(false)
@@ -1810,6 +1967,9 @@ class MainActivity : AppCompatActivity() {
 
     private fun updateBackCallbackState() {
         backCallback.isEnabled = fullscreenView != null ||
+            libraryController.isVisible ||
+            downloadsController.isVisible ||
+            settingsController.isVisible ||
             binding.blocklistScreen.isVisible ||
             binding.browserMenuScrim.isVisible ||
             binding.findInPageBar.isVisible ||
@@ -1819,19 +1979,13 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupBottomBarControls() {
-        binding.btnBack.setOnClickListener {
-            navigateBack()
-        }
-        binding.btnForward.setOnClickListener {
-            navigateForward()
-        }
+        binding.btnBack.setOnClickListener { navigateBack() }
+        binding.btnForward.setOnClickListener { navigateForward() }
         binding.btnReload.setOnClickListener {
             val wv = activeWebView() ?: return@setOnClickListener
             if (isPageLoading) wv.stopLoading() else wv.reload()
         }
-        binding.tvUrlDomain.setOnClickListener {
-            setSearchOverlayVisible(true)
-        }
+        binding.tvUrlDomain.setOnClickListener { setSearchOverlayVisible(true) }
         binding.btnTabsContainer.setOnClickListener {
             val active = tabs.firstOrNull { it.id == activeTabId }
             currentSection = if (active?.isIncognito == true) TabSection.INCOGNITO else TabSection.NORMAL
@@ -1896,9 +2050,7 @@ class MainActivity : AppCompatActivity() {
             updateBackCallbackState()
         }
 
-        binding.btnClearSearchInput.setOnClickListener {
-            binding.etSearchOverlay.setText("")
-        }
+        binding.btnClearSearchInput.setOnClickListener { binding.etSearchOverlay.setText("") }
 
         binding.btnVoiceSearch.setOnClickListener {
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
@@ -1908,9 +2060,7 @@ class MainActivity : AppCompatActivity() {
                 )
                 putExtra(RecognizerIntent.EXTRA_PROMPT, "Speak to search")
             }
-            runCatching {
-                voiceSearchLauncher.launch(intent)
-            }.onFailure {
+            runCatching { voiceSearchLauncher.launch(intent) }.onFailure {
                 Toast.makeText(this, "Voice search unavailable", Toast.LENGTH_SHORT).show()
             }
         }
@@ -1975,6 +2125,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshSearchSuggestions(query: String) {
         latestSuggestQuery = query
+        val flags = appData.getSearchSuggestFlags()
 
         val matchingHistory = if (query.isBlank()) {
             searchHistory.take(12)
@@ -1982,14 +2133,23 @@ class MainActivity : AppCompatActivity() {
             searchHistory.filter { it.contains(query, ignoreCase = true) }.take(8)
         }
 
-        val localList = matchingHistory
-            .reversed()
-            .map { q -> SearchSuggestion(id = "h_$q", query = q, isHistory = true) }
+        val localList = mutableListOf<SearchSuggestion>()
+        if (query.isNotBlank() && "Bookmarks" in flags) {
+            appData.loadBookmarks()
+                .filter { it.title.contains(query, true) || it.url.contains(query, true) }
+                .take(3)
+                .forEach { b ->
+                    localList.add(SearchSuggestion(id = "bm_${b.id}", query = b.url, subtitle = b.title, isHistory = false))
+                }
+        }
+        matchingHistory.reversed().forEach { q ->
+            localList.add(SearchSuggestion(id = "h_$q", query = q, isHistory = true))
+        }
 
         suggestionAdapter.submitList(localList)
         binding.tvNoSearchHistory.isVisible = localList.isEmpty() && query.isBlank()
 
-        if (query.length >= 2 && !looksLikeUrl(query)) {
+        if ("Search engine" in flags && query.length >= 2 && !looksLikeUrl(query)) {
             suggestExecutor.execute {
                 val remote = fetchLiveSuggestions(query)
                 if (query != latestSuggestQuery || remote.isEmpty()) return@execute
@@ -2113,11 +2273,7 @@ class MainActivity : AppCompatActivity() {
                 }
             },
             onTabLongClick = { tab ->
-                if (!isSelectionMode) {
-                    enterSelectionMode(tab.id)
-                } else {
-                    toggleTabSelection(tab.id)
-                }
+                if (!isSelectionMode) enterSelectionMode(tab.id) else toggleTabSelection(tab.id)
             },
             onTabClose = { tab -> closeTab(tab.id) }
         )
@@ -2194,9 +2350,7 @@ class MainActivity : AppCompatActivity() {
 
         binding.btnCancelSelect.setOnClickListener { exitSelectionMode() }
         binding.btnSelectGroup.setOnClickListener {
-            if (selectedTabIds.isNotEmpty()) {
-                showCreateGroupDialog(selectedTabIds.toSet())
-            }
+            if (selectedTabIds.isNotEmpty()) showCreateGroupDialog(selectedTabIds.toSet())
         }
         binding.btnSelectClose.setOnClickListener {
             val idsToClose = selectedTabIds.toList()
@@ -2211,12 +2365,14 @@ class MainActivity : AppCompatActivity() {
             refreshTabManagerUi()
         }
 
-        binding.btnScrollTop.setOnClickListener {
-            binding.rvTabs.smoothScrollToPosition(0)
-        }
+        binding.btnScrollTop.setOnClickListener { binding.rvTabs.smoothScrollToPosition(0) }
 
         binding.btnToggleLayout.setOnClickListener { toggleLayoutMode() }
-        binding.btnCleanData.setOnClickListener { showDeleteBrowsingDataDialog() }
+        binding.btnCleanData.setOnClickListener {
+            settingsController.showClearDataDialog("Clear data", ClearDataSelection()) { sel ->
+                executeClearData(sel, showToast = true)
+            }
+        }
         binding.btnNewTabCenter.setOnClickListener {
             when (currentSection) {
                 TabSection.NORMAL -> openNewTab(incognito = false, groupId = activeGroupFilterId)
@@ -2257,7 +2413,9 @@ class MainActivity : AppCompatActivity() {
         }
         binding.menuDeleteData.setOnClickListener {
             binding.tabMenuScrim.isVisible = false
-            showDeleteBrowsingDataDialog()
+            settingsController.showClearDataDialog("Clear data", ClearDataSelection()) { sel ->
+                executeClearData(sel, showToast = true)
+            }
         }
     }
 
@@ -2351,12 +2509,12 @@ class MainActivity : AppCompatActivity() {
     private fun openNewTab(
         incognito: Boolean,
         groupId: String? = null,
-        url: String = defaultSearchEngine.homeUrl,
+        url: String = effectiveHomeUrl(),
         parentTabId: String? = null
     ) {
         val group = tabGroups.firstOrNull { it.id == groupId }
         val newTab = BrowserTab(
-            title = if (url == defaultSearchEngine.homeUrl) defaultSearchEngine.displayName else url,
+            title = if (url == effectiveHomeUrl()) defaultSearchEngine.displayName else url,
             url = url,
             isActive = true,
             isIncognito = incognito,
@@ -2392,6 +2550,9 @@ class MainActivity : AppCompatActivity() {
         if (!removed.isIncognito) {
             recentClosedTabs.addFirst(removed.copy(isActive = false, isSelected = false))
             while (recentClosedTabs.size > MAX_RECENT_TABS) recentClosedTabs.removeLast()
+            if (!silent && appData.isUndoCloseToastEnabled()) {
+                Toast.makeText(this, "Closed tab (reopen via Recent Tabs)", Toast.LENGTH_SHORT).show()
+            }
         }
         tabFavicons.remove(tabId)
         destroyTabWebView(tabId)
@@ -2403,7 +2564,7 @@ class MainActivity : AppCompatActivity() {
         if (tabs.isEmpty()) {
             val fresh = BrowserTab(
                 title = defaultSearchEngine.displayName,
-                url = defaultSearchEngine.homeUrl,
+                url = effectiveHomeUrl(),
                 isActive = true
             )
             tabs.add(fresh)
@@ -2461,7 +2622,7 @@ class MainActivity : AppCompatActivity() {
             if (tabs.isEmpty()) {
                 val fresh = BrowserTab(
                     title = defaultSearchEngine.displayName,
-                    url = defaultSearchEngine.homeUrl,
+                    url = effectiveHomeUrl(),
                     isActive = true
                 )
                 tabs.add(fresh)
@@ -2473,26 +2634,6 @@ class MainActivity : AppCompatActivity() {
             activeGroupFilterId = null
             persistState()
             refreshTabManagerUi()
-        }
-    }
-
-    private fun showDeleteBrowsingDataDialog() {
-        showGlassConfirmDialog(
-            title = "Delete browsing data?",
-            message = "This will clear cache, cookies, saved logins, search history, and recent tabs."
-        ) {
-            liveWebViews.values.forEach { wv ->
-                wv.clearCache(true)
-                wv.clearHistory()
-                wv.clearFormData()
-            }
-            CookieManager.getInstance().removeAllCookies(null)
-            CookieManager.getInstance().flush()
-            WebStorage.getInstance().deleteAllData()
-            recentClosedTabs.clear()
-            searchHistory.clear()
-            storage.saveSearchHistory(emptyList())
-            Toast.makeText(this, "Browsing data cleared", Toast.LENGTH_SHORT).show()
         }
     }
 
